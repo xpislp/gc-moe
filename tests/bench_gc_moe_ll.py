@@ -100,7 +100,7 @@ def stage(buffer, x, idx, prob, tokens, experts, world, topk, variant):
     buffer.topk_weights[:tokens].copy_(prob)
     if buffer.num_shared_experts:
         query = gc_moe.get_block_m_for_gc_moe if variant == "gc" else gc_moe.get_block_m_for_gc_moe_ll
-        query_options = {} if variant in ("gc", "ll", "ll_noff", "ll_nopf", "ll_now1", "ll_ba", "ll_fp") else dict(direct_pull=variant in ("ll_direct", "ll_pipeline"))
+        query_options = {} if variant in ("gc", "ll", "ll_noff", "ll_nopf", "ll_now1", "ll_ba", "ll_fp", "ll_pm", "ll_nofp", "ll_nopm") else dict(direct_pull=variant in ("ll_direct", "ll_pipeline"))
         bm = query(world, experts, buffer.num_max_tokens_per_rank, tokens, topk, **query_options)
         rows = torch.arange(tokens, device='cuda')
         u = rows % bm
@@ -176,7 +176,7 @@ def main():
         def call(v, weight_set=0):
             current_weights, current_sw = weight_sets[weight_set]
             fn = gc_moe.fp8_fp4_gc_moe if v == 'gc' else gc_moe.fp8_fp4_gc_moe_ll
-            kwargs = {} if v in ('gc', 'll', 'll_noff', 'll_nopf', 'll_now1', 'll_ba', 'll_fp') else dict(direct_pull=v in ('ll_direct', 'll_pipeline'))
+            kwargs = {} if v in ('gc', 'll', 'll_noff', 'll_nopf', 'll_now1', 'll_ba', 'll_fp', 'll_pm', 'll_nofp', 'll_nopm') else dict(direct_pull=v in ('ll_direct', 'll_pipeline'))
             previous_tuning = os.environ.get('GC_MOE_LL_TUNING')
             if v == 'll_legacy':
                 os.environ['GC_MOE_LL_TUNING'] = '0'
@@ -195,6 +195,15 @@ def main():
             previous_fp = os.environ.get('GC_MOE_LL_FAST_PUB')
             if v == 'll_fp':
                 os.environ['GC_MOE_LL_FAST_PUB'] = '1'
+            if v == 'll_nofp':
+                os.environ['GC_MOE_LL_FAST_PUB'] = '0'
+            previous_pm = os.environ.get('GC_MOE_LL_PUB_MERGE')
+            if v == 'll_pm':
+                os.environ['GC_MOE_LL_FAST_PUB'] = '1'
+                os.environ['GC_MOE_LL_PUB_MERGE'] = '1'
+            if v == 'll_nopm':
+                os.environ['GC_MOE_LL_FAST_PUB'] = '1'
+                os.environ['GC_MOE_LL_PUB_MERGE'] = '0'
             previous = os.environ.get('GC_MOE_LL_DIRECT_PIPELINE')
             if v in ('ll_direct', 'll_pipeline'):
                 os.environ['GC_MOE_LL_DIRECT_PIPELINE'] = '1' if v == 'll_pipeline' else '0'
@@ -225,6 +234,10 @@ def main():
                     os.environ.pop('GC_MOE_LL_FAST_PUB', None)
                 else:
                     os.environ['GC_MOE_LL_FAST_PUB'] = previous_fp
+                if previous_pm is None:
+                    os.environ.pop('GC_MOE_LL_PUB_MERGE', None)
+                else:
+                    os.environ['GC_MOE_LL_PUB_MERGE'] = previous_pm
                 if previous is None:
                     os.environ.pop('GC_MOE_LL_DIRECT_PIPELINE', None)
                 else:

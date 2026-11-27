@@ -671,16 +671,27 @@ def prepare_role_binaries(config, y: torch.Tensor,
     # the stage depth while warp 0 still waits the pool fill, draining the
     # DRAM window left idle between the shared stream and the routed stream.
     b_ahead = b_ahead_env == '1' and low_latency and not direct_pull
-    fast_pub_env = os.environ.get('GC_MOE_LL_FAST_PUB', '0')
+    fast_pub_env = os.environ.get('GC_MOE_LL_FAST_PUB', '1')
     if fast_pub_env not in ('0', '1'):
         raise ValueError('GC_MOE_LL_FAST_PUB must be 0 or 1')
     # The dispatch grid's cross-CTA barrier is redundant in the LL route
     # partition: each expert's owning CTA writes its source indices and
     # publishes its count, so a thread barrier carries the ordering.
+    # A/B: T=4 49.5 -> 47.9 us, T=32 56.6 -> 56.1 us; default on.
     fast_pub = fast_pub_env == '1' and low_latency
+    pub_merge_env = os.environ.get('GC_MOE_LL_PUB_MERGE', '1')
+    if pub_merge_env not in ('0', '1'):
+        raise ValueError('GC_MOE_LL_PUB_MERGE must be 0 or 1')
+    # The LL count publish runs one fused pass: the owning publisher thread
+    # stores its expert's count, issues its own release fence and releases
+    # the sum, dropping the CTA-wide barrier and the 256-thread fence wave
+    # between the two passes. A/B: T=32 56.1 -> 53.0 us, T<=16 neutral;
+    # default on, requires fast_pub's owning-CTA ordering argument.
+    pub_merge = pub_merge_env == '1' and low_latency and fast_pub
     key = (key, low_latency, direct_pull, l1_group, direct_pipeline,
            context.dispatch_first, context.finalize_first, w2_prefetch,
-           w1_prefetch, w1_prefetch_experts, sched_trace, b_ahead, fast_pub)
+           w1_prefetch, w1_prefetch_experts, sched_trace, b_ahead, fast_pub,
+           pub_merge)
     prepared = _CACHE.get(key)
     if prepared is None:
         with COMPILE_LOCK:
@@ -726,7 +737,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                         w2_prefetch=w2_prefetch, w1_prefetch=w1_prefetch,
                         w1_prefetch_experts=w1_prefetch_experts,
                         sched_trace=sched_trace, b_ahead=b_ahead,
-                        fast_pub=fast_pub,
+                        fast_pub=fast_pub, pub_merge=pub_merge,
                         role_config=role_configs[index],
                         combine_geometry=combine_geometry if role == 3 else None)
                     role_kernels.append(role_kernel)

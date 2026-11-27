@@ -280,7 +280,8 @@ class GCMoERoleKernel:
                  low_latency: bool = False, direct_pull: bool = False, l1_group: int = 1, direct_pipeline: bool = False, dispatch_first: bool = False,
                  w2_prefetch: bool = False, w1_prefetch: bool = False,
                  w1_prefetch_experts: int = 0, sched_trace: bool = False,
-                 b_ahead: bool = False, fast_pub: bool = False):
+                 b_ahead: bool = False, fast_pub: bool = False,
+                 pub_merge: bool = False):
         if role_config.role != role or role_config.block_m != block_m:
             raise ValueError('kernel role/block M differs from its host configuration')
         math_stages = role_config.num_stages
@@ -304,6 +305,7 @@ class GCMoERoleKernel:
         self.sched_trace = sched_trace
         self.b_ahead = b_ahead
         self.fast_pub = fast_pub
+        self.pub_merge = pub_merge
         self.low_latency = low_latency
         self.direct_pull = direct_pull
         self.direct_pipeline = direct_pipeline
@@ -879,50 +881,82 @@ class GCMoERoleKernel:
                 publish_start = Uint32(tid) * Uint32(self.dispatch_sms) + Uint32(block)
                 publish_stride = self.dispatch_warps * 32 * self.dispatch_sms
             if block == 0 or self.low_latency:
-                for expert_iter in cutlass.range(
-                        publish_start, Uint32(self.num_ranks * self.local_experts),
-                        publish_stride, unroll_full=True):
-                    expert_idx = Uint32(expert_iter)
-                    dst_rank = expert_idx // Uint32(self.local_experts)
-                    dst_local = expert_idx % Uint32(self.local_experts)
-                    dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
-                    if cutlass.const_expr(self.low_latency):
-                        status = (Uint64(1) << 32) | Uint64(expert_token_count[expert_idx])
-                    else:
-                        status = ld_global_u64(
-                            signals.iterator + SIGNAL_OFFSETS['expert_send_count'] // 4 +
-                            expert_idx * Uint32(2))
-                    remote_count = cute.make_ptr(
-                        Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count']) +
-                        Uint64(gen * Uint32(self.num_ranks * self.local_experts * 8)) +
-                        Uint64((rank_idx * Uint32(self.local_experts) + dst_local) *
-                               Uint32(8)), cute.AddressSpace.gmem,
-                        assumed_align=8)
-                    st_global_u64(remote_count, status & Uint64(0xffffffff))
-                # The grid acquire carries all route writes. Transfer
-                # them, plus every per-rank count store,
-                # to every publisher before the system release fence.
-                cute.arch.sync_threads()
-                fence_acq_rel_sys()
-                for expert_iter in cutlass.range(
-                        publish_start, Uint32(self.num_ranks * self.local_experts),
-                        publish_stride, unroll_full=True):
-                    expert_idx = Uint32(expert_iter)
-                    dst_rank = expert_idx // Uint32(self.local_experts)
-                    dst_local = expert_idx % Uint32(self.local_experts)
-                    dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
-                    if cutlass.const_expr(self.low_latency):
-                        status = (Uint64(1) << 32) | Uint64(expert_token_count[expert_idx])
-                    else:
-                        status = ld_global_u64(
-                            signals.iterator + SIGNAL_OFFSETS['expert_send_count'] // 4 +
-                            expert_idx * Uint32(2))
-                    remote_sum = cute.make_ptr(
-                        Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count_sum']) +
-                        Uint64(gen * Uint32(self.local_experts * 8)) +
-                        Uint64(dst_local * Uint32(8)),
-                        cute.AddressSpace.gmem, assumed_align=8)
-                    atom_sys_add_u64(remote_sum, status)
+                if cutlass.const_expr(self.low_latency and self.fast_pub and
+                                      self.pub_merge):
+                    # Fused publish: LL assigns each expert a single owning
+                    # publisher thread which performs both its count store
+                    # and its sum release, so a per-thread system fence
+                    # between them carries the route writes the fast_pub
+                    # barrier already imported into this CTA. One pass drops
+                    # the CTA-wide barrier and the second loop's setup.
+                    for expert_iter in cutlass.range(
+                            publish_start, Uint32(self.num_ranks * self.local_experts),
+                            publish_stride, unroll_full=True):
+                        expert_idx = Uint32(expert_iter)
+                        dst_rank = expert_idx // Uint32(self.local_experts)
+                        dst_local = expert_idx % Uint32(self.local_experts)
+                        dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
+                        status = (Uint64(1) << 32) | \
+                            Uint64(expert_token_count[expert_idx])
+                        remote_count = cute.make_ptr(
+                            Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count']) +
+                            Uint64(gen * Uint32(self.num_ranks * self.local_experts * 8)) +
+                            Uint64((rank_idx * Uint32(self.local_experts) + dst_local) *
+                                   Uint32(8)), cute.AddressSpace.gmem,
+                            assumed_align=8)
+                        st_global_u64(remote_count, status & Uint64(0xffffffff))
+                        fence_acq_rel_sys()
+                        remote_sum = cute.make_ptr(
+                            Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count_sum']) +
+                            Uint64(gen * Uint32(self.local_experts * 8)) +
+                            Uint64(dst_local * Uint32(8)),
+                            cute.AddressSpace.gmem, assumed_align=8)
+                        atom_sys_add_u64(remote_sum, status)
+                else:
+                    for expert_iter in cutlass.range(
+                            publish_start, Uint32(self.num_ranks * self.local_experts),
+                            publish_stride, unroll_full=True):
+                        expert_idx = Uint32(expert_iter)
+                        dst_rank = expert_idx // Uint32(self.local_experts)
+                        dst_local = expert_idx % Uint32(self.local_experts)
+                        dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
+                        if cutlass.const_expr(self.low_latency):
+                            status = (Uint64(1) << 32) | Uint64(expert_token_count[expert_idx])
+                        else:
+                            status = ld_global_u64(
+                                signals.iterator + SIGNAL_OFFSETS['expert_send_count'] // 4 +
+                                expert_idx * Uint32(2))
+                        remote_count = cute.make_ptr(
+                            Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count']) +
+                            Uint64(gen * Uint32(self.num_ranks * self.local_experts * 8)) +
+                            Uint64((rank_idx * Uint32(self.local_experts) + dst_local) *
+                                   Uint32(8)), cute.AddressSpace.gmem,
+                            assumed_align=8)
+                        st_global_u64(remote_count, status & Uint64(0xffffffff))
+                    # The grid acquire carries all route writes. Transfer
+                    # them, plus every per-rank count store,
+                    # to every publisher before the system release fence.
+                    cute.arch.sync_threads()
+                    fence_acq_rel_sys()
+                    for expert_iter in cutlass.range(
+                            publish_start, Uint32(self.num_ranks * self.local_experts),
+                            publish_stride, unroll_full=True):
+                        expert_idx = Uint32(expert_iter)
+                        dst_rank = expert_idx // Uint32(self.local_experts)
+                        dst_local = expert_idx % Uint32(self.local_experts)
+                        dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
+                        if cutlass.const_expr(self.low_latency):
+                            status = (Uint64(1) << 32) | Uint64(expert_token_count[expert_idx])
+                        else:
+                            status = ld_global_u64(
+                                signals.iterator + SIGNAL_OFFSETS['expert_send_count'] // 4 +
+                                expert_idx * Uint32(2))
+                        remote_sum = cute.make_ptr(
+                            Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count_sum']) +
+                            Uint64(gen * Uint32(self.local_experts * 8)) +
+                            Uint64(dst_local * Uint32(8)),
+                            cute.AddressSpace.gmem, assumed_align=8)
+                        atom_sys_add_u64(remote_sum, status)
             cute.arch.sync_threads()
             # Each per-expert acquire below imports every rank's route/count
             # stores, replacing the dispatch rank barrier. Include zero-token

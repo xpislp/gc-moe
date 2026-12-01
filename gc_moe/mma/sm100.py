@@ -165,7 +165,7 @@ def issue_mixed_k128(weight_desc_start: Uint32, activation_desc_start: Uint32,
                      shared_weight_gran_k: cutlass.Constexpr,
                      has_shared: cutlass.Constexpr,
                      reuse_descriptors: cutlass.Constexpr,
-                     activation_sf_offset=None) -> None:
+                     activation_sf_offset=None, weight_k_offset=0) -> None:
     """Issue the reference swapped-A/B 2CTA mixed MMA for one K128 stage.
 
     The caller has already completed the stage's TMA G2S and mbarrier wait.
@@ -183,6 +183,7 @@ def issue_mixed_k128(weight_desc_start: Uint32, activation_desc_start: Uint32,
     # the single elected issuer after the stage-full wait.
     if cutlass.const_expr(activation_sf_offset is None):
         activation_sf_offset = stage_idx * sf_block_m
+    global_k = k_block + Uint32(weight_k_offset)
     weight_start = weight_desc_start
     activation_start = activation_desc_start
 
@@ -200,7 +201,7 @@ def issue_mixed_k128(weight_desc_start: Uint32, activation_desc_start: Uint32,
         copy_weight_sf = True
         if cutlass.const_expr(has_shared and shared_weight_gran_k == 128):
             copy_weight_sf = (is_shared == Uint32(0) or
-                              k_block % Uint32(4) == Uint32(0))
+                              global_k % Uint32(4) == Uint32(0) or k_block == Uint32(0))
         if copy_weight_sf:
             weight_sf_start = Uint32(
                 (Uint32((weight_sf_smem + stage_idx * 128).toint()) >>
@@ -216,7 +217,7 @@ def issue_mixed_k128(weight_desc_start: Uint32, activation_desc_start: Uint32,
             weight_sf_id = Uint32(k)
             if cutlass.const_expr(has_shared and shared_weight_gran_k == 128):
                 weight_sf_id = _select_sfb_id(
-                    is_shared, k_block % Uint32(4), Uint32(k))
+                    is_shared, global_k % Uint32(4), Uint32(k))
             runtime_instr_desc = (
                 instr_desc_base | (weight_sf_id << Uint32(29)) |
                 Uint32(16 * k))

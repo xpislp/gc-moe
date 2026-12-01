@@ -277,6 +277,9 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                    w1_prefetch: cutlass.Constexpr = 0,
                    w1_prefetch_experts: cutlass.Constexpr = 0,
                    sched_trace: cutlass.Constexpr = 0,
+                   incremental: cutlass.Constexpr = 0,
+                   dense: cutlass.Constexpr = 0,
+                   fixed_pool_blocks: cutlass.Constexpr = 0,
 ) -> None:
     """Publish shared and interleaved routed tasks, then the end sentinel."""
     if cutlass.const_expr(sched_trace):
@@ -316,16 +319,140 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
     # Each lane owns experts wave*32+lane in registers, as in
     # GCMoEScheduler. The count cache survives routed L1/L2 task
     # claims, without an E-dependent shared prefix allocation.
-    for wave in cutlass.range_constexpr(
-            (local_experts + 31) // 32):
-        local_expert = Uint32(wave * 32 + lane)
+    if cutlass.const_expr(dense):
+        # Dense static dispatch: every local expert processes every
+        # global token, so each expert's count is the full gather width
+        # and the routed pool layout is static. No receive quorum is
+        # polled at all: the routed L1/L2 task stream below starts as
+        # soon as the shared phase published, so the weight stream
+        # overlaps dispatch instead of waiting for the count chain.
+        total_tokens = num_tokens * Uint32(num_ranks)
+        for wave in cutlass.range_constexpr(
+                (local_experts + 31) // 32):
+            local_expert = Uint32(wave * 32 + lane)
+            static_count = Uint32(0)
+            if local_expert < Uint32(local_experts):
+                static_count = total_tokens
+            expert_counts[wave] = static_count
+    elif cutlass.const_expr(incremental and local_experts <= 32):
+        # Staggered publication: per-expert receive-count quorums land
+        # at different times, and the routed task stream's pool-block
+        # prefix only depends on experts 0..e. Once a prefix of experts
+        # has quorumed, publish their leading L1 tasks immediately while
+        # later experts are still in flight. Publication keeps the global
+        # task-index order and the same claim counters, so the interleaved
+        # loop below continues exactly where this left off. Pending
+        # (still-zero) experts contribute no pool blocks, so already
+        # published prefixes stay stable; the cap keeps the first L2
+        # wave's L1 lead intact so the interleave rhythm is unchanged.
+        # A speculative claim that outruns the prefix waits as pending
+        # (never dropped) and is flushed once the final count is known.
+        expected = Uint32(dispatch_sms * num_ranks)
+        for wave in cutlass.range_constexpr(
+                (local_experts + 31) // 32):
+            expert_counts[wave] = Uint32(0)
+        own_arrived = Uint32(0)
+        if lane >= Int32(local_experts):
+            own_arrived = Uint32(1)
+        pending_idx = Uint32(0xffffffff)
+        # Loop-carried names get a typed seed so every join point sees
+        # one type; the poll/publish body reassigns them before use.
         count = Uint64(0)
-        if local_expert < Uint32(local_experts):
-            while Uint32(count >> 32) != Uint32(
-                    dispatch_sms * num_ranks):
-                count = ld_volatile_u64(recv_ptr + local_expert * 2)
-            count = ld_acquire_sys_u64(recv_ptr + local_expert * 2)
-        expert_counts[wave] = Uint32(count)
+        local_expert = Uint32(0)
+        m_block = Uint32(0)
+        valid_m = Uint32(0)
+        task_idx = Uint32(0)
+        pool_block = Uint32(0)
+        n_cluster = Uint32(0)
+        l1_tasks_const = (l1_clusters + l1_group - 1) // l1_group
+        inc_cap_blocks = (compute_sms // 2 + l2_clusters - 1) // l2_clusters
+        polling = True
+        while polling:
+            for wave in cutlass.range_constexpr(
+                    (local_experts + 31) // 32):
+                local_expert = Uint32(wave * 32 + lane)
+                if local_expert < Uint32(local_experts) and \
+                        own_arrived == Uint32(0):
+                    count = ld_volatile_u64(
+                        recv_ptr + local_expert * 2)
+                    if Uint32(count >> 32) == expected:
+                        count = ld_acquire_sys_u64(
+                            recv_ptr + local_expert * 2)
+                        expert_counts[wave] = Uint32(count)
+                        own_arrived = Uint32(1)
+            cute.arch.sync_warp()
+            done_mask = Uint32(
+                cute.arch.vote_ballot_sync(own_arrived == Uint32(1)))
+            if done_mask == Uint32(0xffffffff):
+                polling = False
+            else:
+                # Longest run of quorumed experts from expert 0; lanes
+                # past the expert count hold zero blocks.
+                prefix_mask = (done_mask ^ (done_mask + Uint32(1))) \
+                    >> Uint32(1)
+                lane_blocks = Uint32(0)
+                for wave in cutlass.range_constexpr(
+                        (local_experts + 31) // 32):
+                    if (prefix_mask >> Uint32(wave * 32 + lane)) & \
+                            Uint32(1) != Uint32(0):
+                        received = expert_counts[wave]
+                        lane_blocks += (received + Uint32(block_m - 1)) \
+                            // Uint32(block_m)
+                prefix_blocks = cute.arch.warp_redux_sync(
+                    lane_blocks, 'add')
+                limit = min(prefix_blocks, Uint32(inc_cap_blocks)) * \
+                    Uint32(l1_tasks_const)
+                publish_idx = Uint32(0xffffffff)
+                if pending_idx < limit:
+                    publish_idx = pending_idx
+                    pending_idx = Uint32(0xffffffff)
+                if publish_idx == Uint32(0xffffffff) and \
+                        pending_idx == Uint32(0xffffffff):
+                    # One speculative claim per round; a warp holding a
+                    # pending index waits instead of claiming another.
+                    task_idx = claim_task(l1_count_ptr, Int32(lane))
+                    if task_idx < limit:
+                        publish_idx = task_idx
+                    else:
+                        pending_idx = task_idx
+                if publish_idx != Uint32(0xffffffff):
+                    wait_task_slot(empty, iteration)
+                    pool_block = publish_idx // Uint32(l1_tasks_const)
+                    n_cluster = (publish_idx % Uint32(l1_tasks_const)) * \
+                        Uint32(l1_group)
+                    local_expert, m_block, valid_m = \
+                        locate_routed_pool_block(
+                            expert_counts, pool_block, Uint32(lane),
+                            local_experts, block_m)
+                    for offset in cutlass.range_constexpr(l1_group):
+                        if n_cluster + Uint32(offset) < Uint32(l1_clusters):
+                            if cutlass.const_expr(offset > 0):
+                                wait_task_slot(empty, iteration)
+                            publish_iteration(task, full, iteration, Int32(lane),
+                                              Uint32(GCBlockPhase.Linear1), local_expert,
+                                              m_block, n_cluster + Uint32(offset),
+                                              local_expert * Uint32(fixed_pool_blocks) + m_block if cutlass.const_expr(fixed_pool_blocks) else pool_block, valid_m,
+                                              Uint32(2 * intermediate), Uint32(hidden))
+                            iteration = Uint32(iteration + Uint32(1))
+                    if cutlass.const_expr(sched_trace):
+                        if r2s_l1 == Uint64(0):
+                            r2s_l1 = read_clock64()
+                cute.arch.sync_warp()
+    else:
+        for wave in cutlass.range_constexpr(
+                (local_experts + 31) // 32):
+            local_expert = Uint32(wave * 32 + lane)
+            count = Uint64(0)
+            if local_expert < Uint32(local_experts):
+                while Uint32(count >> 32) != Uint32(
+                        dispatch_sms * num_ranks):
+                    count = ld_volatile_u64(recv_ptr + local_expert * 2)
+                count = ld_acquire_sys_u64(recv_ptr + local_expert * 2)
+            expert_counts[wave] = Uint32(count)
+            if cutlass.const_expr(sched_trace):
+                if local_expert < Uint32(local_experts):
+                    cute.printf('TRACE_R2Q e={} q={}\n', local_expert,
+                                Uint32(read_clock64() - r2s_t0))
     cute.arch.sync_warp()
     if cutlass.const_expr(sched_trace):
         r2s_counts = read_clock64()
@@ -338,6 +465,31 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
         lane_m_blocks += own_blocks
     routed_m_blocks = cute.arch.warp_redux_sync(
         lane_m_blocks, 'add')
+    if cutlass.const_expr(incremental and local_experts <= 32):
+        # A speculative claim can sit past the quorum-time prefix; the
+        # final block count now decides whether it was a real task.
+        if pending_idx < routed_m_blocks * l1_tasks_const:
+            wait_task_slot(empty, iteration)
+            pool_block = pending_idx // Uint32(l1_tasks_const)
+            n_cluster = (pending_idx % Uint32(l1_tasks_const)) * \
+                Uint32(l1_group)
+            local_expert, m_block, valid_m = \
+                locate_routed_pool_block(
+                    expert_counts, pool_block, Uint32(lane),
+                    local_experts, block_m)
+            for offset in cutlass.range_constexpr(l1_group):
+                if n_cluster + Uint32(offset) < Uint32(l1_clusters):
+                    if cutlass.const_expr(offset > 0):
+                        wait_task_slot(empty, iteration)
+                    publish_iteration(task, full, iteration, Int32(lane),
+                                      Uint32(GCBlockPhase.Linear1), local_expert,
+                                      m_block, n_cluster + Uint32(offset),
+                                              local_expert * Uint32(fixed_pool_blocks) + m_block if cutlass.const_expr(fixed_pool_blocks) else pool_block, valid_m,
+                                      Uint32(2 * intermediate), Uint32(hidden))
+                    iteration = Uint32(iteration + Uint32(1))
+            if cutlass.const_expr(sched_trace):
+                if r2s_l1 == Uint64(0):
+                    r2s_l1 = read_clock64()
     # Match GCMoEScheduler::get_gc_num_l1_warmup_waves and
     # get_next_task for one locality domain: enough L1 work is
     # issued before the first L2 wave, then one L1 follows each
@@ -358,6 +510,15 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
         l1_warmup = min(total_l1_waves,
                         max(Uint32(first_l2_warmup), interleave_warmup))
     l1_done = Uint32(0xffffffff)
+    # Loop-carried names get a typed seed so every join point in the
+    # scheduling loop sees one type on both the incremental and the
+    # non-incremental path; the body reassigns them before use.
+    local_expert = Uint32(0)
+    m_block = Uint32(0)
+    valid_m = Uint32(0)
+    task_idx = Uint32(0)
+    pool_block = Uint32(0)
+    n_cluster = Uint32(0)
     scheduling = True
     while scheduling:
         wait_task_slot(empty, iteration)
@@ -381,7 +542,8 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                                 wait_task_slot(empty, iteration)
                             publish_iteration(task, full, iteration, Int32(lane),
                                               Uint32(GCBlockPhase.Linear1), local_expert,
-                                              m_block, n_cluster + Uint32(offset), pool_block, valid_m,
+                                              m_block, n_cluster + Uint32(offset),
+                                              local_expert * Uint32(fixed_pool_blocks) + m_block if cutlass.const_expr(fixed_pool_blocks) else pool_block, valid_m,
                                               Uint32(2 * intermediate), Uint32(hidden))
                             iteration = Uint32(iteration + Uint32(1))
                     if cutlass.const_expr(sched_trace):
@@ -414,7 +576,8 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                         pass
                     publish_iteration(task, full, iteration, Int32(lane),
                                       Uint32(GCBlockPhase.Linear2), local_expert,
-                                      m_block, n_cluster, pool_block, valid_m,
+                                      m_block, n_cluster,
+                                      local_expert * Uint32(fixed_pool_blocks) + m_block if cutlass.const_expr(fixed_pool_blocks) else pool_block, valid_m,
                                       Uint32(hidden), Uint32(intermediate))
                     iteration = Uint32(iteration + Uint32(1))
                     if cutlass.const_expr(sched_trace):

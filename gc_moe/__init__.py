@@ -8,6 +8,7 @@ from .gc import (
     get_block_m_for_gc_moe,
     get_symm_buffer_for_gc_moe,
     transform_weights_for_gc_moe,
+    clone_weights_for_gc_moe,
 )
 
 from .sm90_gc import (
@@ -24,7 +25,11 @@ from .sm120_gc import (
     sm120_fp8_fp4_gc_moe,
 )
 
+from .common.replicated_experts import PreparedReplicatedExperts, prepare_replicated_experts
+
 __all__ = [
+    'PreparedReplicatedExperts',
+    'prepare_replicated_experts',
     'SM90GCSymmBuffer',
     'get_symm_buffer_for_gc_moe_sm90',
     'transform_weights_for_gc_moe_sm90',
@@ -40,6 +45,7 @@ __all__ = [
     'get_block_m_for_gc_moe',
     'get_symm_buffer_for_gc_moe',
     'transform_weights_for_gc_moe',
+    'clone_weights_for_gc_moe',
 ]
 
 __version__ = '0.6.2'

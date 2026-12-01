@@ -185,6 +185,45 @@ def _gc_transpose_sf(sf: torch.Tensor) -> torch.Tensor:
     return result if sf.ndim == 3 else result.squeeze(0)
 
 
+def clone_weights_for_gc_moe(*weight_pairs, compressible: bool = True):
+    """Clone transformed inference weight pairs into explicit CUDA VMM storage.
+
+    This SM100 preparation step runs before graph capture. Hardware compression
+    is lossless and must be granted by the driver; its performance depends on
+    the data. ``compressible=False`` provides the same allocation layout without
+    compression. Every call creates independent storage and verifies its bytes.
+
+    Pass routed/shared ``(payload, int32_scales)`` pairs, including ``None`` for
+    absent shared pairs. Returned tensors preserve dtype, shape and strides;
+    their storage owns the mapping through the last live view. Inference takes
+    the returned pairs directly. Prepare each rotated weight set separately.
+    """
+    if not weight_pairs or not isinstance(compressible, bool):
+        raise ValueError('provide weight pairs and a boolean compressible flag')
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError('weight storage must be prepared before graph capture')
+    device = torch.cuda.current_device()
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        raise NotImplementedError('compressed GC weight preparation is validated for SM100')
+    present = False
+    for pair in weight_pairs:
+        if pair is None:
+            continue
+        present = True
+        if (not isinstance(pair, (tuple, list)) or len(pair) != 2 or
+                not all(isinstance(t, torch.Tensor) and t.is_cuda and t.device.index == device
+                        for t in pair) or
+                pair[0].dtype not in (torch.int8, torch.float8_e4m3fn) or
+                pair[1].dtype != torch.int32):
+            raise ValueError('expected transformed payload/int32-scale pairs on the current CUDA device')
+    if not present:
+        raise ValueError('at least one weight pair is required')
+    from ..common.vmm_weights import clone_weight
+    return tuple(None if pair is None else
+                 tuple(clone_weight(t, compressed=compressible, verify=True) for t in pair)
+                 for pair in weight_pairs)
+
+
 def transform_weights_for_gc_moe(
     l1_weights: Tuple[torch.Tensor, torch.Tensor],
     l2_weights: Tuple[torch.Tensor, torch.Tensor], activation: str = 'swiglu',

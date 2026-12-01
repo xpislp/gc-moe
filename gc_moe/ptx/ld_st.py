@@ -482,3 +482,11 @@ def ld_shared_u32x4_sm90(ptr: cute.Pointer, *, loc=None, ip=None):
         '=r,=r,=r,=r,r,~{memory}', has_side_effects=True,
         asm_dialect=llvm.AsmDialect.AD_ATT)
     return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i])) for i in range(4))
+
+
+@dsl_user_op
+def st_release_gpu_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
+    """Publish a value to consumers on the same GPU."""
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'st.release.gpu.global.u64 [$0], $1;', 'l,l,~{memory}',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)

@@ -47,7 +47,9 @@ def load_mixed_k128_tma(activation_map: cute.Pointer,
                         shared_weight_gran_k: cutlass.Constexpr,
                         has_shared: cutlass.Constexpr,
                         shared_weight_cache_hint: cutlass.Constexpr,
-                        routed_weight_linger: cutlass.Constexpr) -> None:
+                        routed_weight_linger: cutlass.Constexpr,
+                        sf_linger: cutlass.Constexpr,
+                        weight_k_offset=0, weight_shape_k=None) -> None:
     """Warp 0/1 stage the same K128 task through 2CTA TensorMaps.
 
     Both CTAs issue their own TMA transfers into local SMEM. The leader's
@@ -90,11 +92,20 @@ def load_mixed_k128_tma(activation_map: cute.Pointer,
             if cutlass.const_expr(shared_weight_gran_k == 128):
                 if is_shared != Uint32(0):
                     gran = Uint32(128)
+        sf_cache_hint = weight_cache_hint
+        # Only the routed SF preference replicated at EP4 T32.
+        if cutlass.const_expr(sf_linger == 1):
+            sf_cache_hint = (Uint64(EVICT_LAST) if is_shared == Uint32(0)
+                             else weight_cache_hint)
         sf_stages = gran // Uint32(32)
-        sf_index = k_block // sf_stages
-        sf_packs_per_expert = (shape_k + gran * Uint32(4) - Uint32(1)) // \
+        global_k = k_block + Uint32(weight_k_offset)
+        sf_index = global_k // sf_stages
+        full_weight_k = shape_k
+        if cutlass.const_expr(weight_shape_k is not None):
+            full_weight_k = weight_shape_k
+        sf_packs_per_expert = (full_weight_k + gran * Uint32(4) - Uint32(1)) // \
             (gran * Uint32(4))
-        load_sf = k_block % sf_stages == Uint32(0)
+        load_sf = global_k % sf_stages == Uint32(0) or k_block == Uint32(0)
         weight_bytes = Uint32(128 * 128 // 2)
         if cutlass.const_expr(has_shared):
             if is_shared != Uint32(0):
@@ -104,12 +115,12 @@ def load_mixed_k128_tma(activation_map: cute.Pointer,
             # Tile-repacked weight maps: (K-tile, rows, kb, expert), so the
             # op reads one contiguous 8KB (FP4) / 16KB (FP8) global range.
             tile_g2s_2cta_4d(weight_smem, weight_map, full_bar,
-                             Uint32(0), n_idx, k_block, local_expert,
+                             Uint32(0), n_idx, global_k, local_expert,
                              weight_cache_hint)
             if load_sf:
                 tile_g2s_2cta_2d(weight_sf_smem, weight_sf_map, full_bar,
                                  n_idx, local_expert * sf_packs_per_expert + sf_index,
-                                 weight_cache_hint)
+                                 sf_cache_hint)
             if cta_rank == Uint32(0):
                 cute.arch.mbarrier_arrive_and_expect_tx(
                     full_bar, (weight_bytes + sf_bytes) * Uint32(2))

@@ -1,0 +1,147 @@
+{
+  "status": "R8_RETAINED_INSTALLED_ALL63_VERIFIED",
+  "parent_R7_archive": "replicated_experts_prepared_selected_r7_validated.tar.gz",
+  "parent_R7_sha256": "b25f4dccf1215acf032e27f5056679c394274465fae881b32af2c0947b0771f9",
+  "policy": "RetainR7 native/default andordinarypreparedT1 behavior. Optional plan=plan.with_compressed_weights() beforecapture yields sameworkspace/group andfour exactmodels usingoriginal protectedallocator;actualdriver must grantcompression1. Caller mayreplaceordinaryplan toreleaseoldowners. No kernel/runtime/MMA/TMA changes.",
+  "source_files": 63,
+  "changed": [
+    "gc_moe/common/replicated_experts.py"
+  ],
+  "old_preparation_forward_methods_AST_exact": true,
+  "native_all6T_and_actualcompressedT8_regression": "84exactCDF checks inherited fromR7: allkernel/runtime/importexport sources unchanged; ownR8nativeT1CDF additionallychecked everylaunch.",
+  "own_GC_bitwise_checks": 20,
+  "own_dynamic_input_stress": 64,
+  "own_screen_exact_float32_MAX": 372,
+  "own_independent_confirm_exact_float32_MAX": 3872,
+  "own_independent_pairmeans": [
+    {
+      "pair": "AB",
+      "rank": "MAX",
+      "capture_pair_mean_delta_us": -0.55816650390625
+    },
+    {
+      "pair": "CD",
+      "rank": "MAX",
+      "capture_pair_mean_delta_us": -0.6011667251586914
+    }
+  ],
+  "own_screen_MAX_rows": [
+    {
+      "order": "perf",
+      "rank": "MAX",
+      "variant": "ll_sp32_kspec1_freg_on_prepared_api",
+      "native_us": 43.62199783325195,
+      "candidate_us": 43.59199905395508,
+      "paired_delta_us": -0.03866767883300781,
+      "vs_retained_ordinary_SP_us": 0.0
+    },
+    {
+      "order": "perf",
+      "rank": "MAX",
+      "variant": "ll_sp32_kspec1_freg_on_prepared_api_newcomp",
+      "native_us": 43.62199783325195,
+      "candidate_us": 43.3799991607666,
+      "paired_delta_us": -0.28800010681152344,
+      "vs_retained_ordinary_SP_us": -0.2646675109863281
+    },
+    {
+      "order": "reverse",
+      "rank": "MAX",
+      "variant": "ll_sp32_kspec1_freg_on_prepared_api",
+      "native_us": 44.049333572387695,
+      "candidate_us": 43.739999771118164,
+      "paired_delta_us": -0.29666709899902344,
+      "vs_retained_ordinary_SP_us": 0.0
+    },
+    {
+      "order": "reverse",
+      "rank": "MAX",
+      "variant": "ll_sp32_kspec1_freg_on_prepared_api_newcomp",
+      "native_us": 44.049333572387695,
+      "candidate_us": 43.48200035095215,
+      "paired_delta_us": -0.5626659393310547,
+      "vs_retained_ordinary_SP_us": -0.2646656036376953
+    }
+  ],
+  "storage_component_confirm_pairmeans": [
+    {
+      "pair": "AB",
+      "rank": "MAX",
+      "capture_pair_mean_delta_us": -0.5139994621276855
+    },
+    {
+      "pair": "CD",
+      "rank": "MAX",
+      "capture_pair_mean_delta_us": -0.5230007171630859
+    }
+  ],
+  "protocol": {
+    "target_calls_per_graph": 24,
+    "shadow_calls_before_EACH_target": 3,
+    "physical_model_sets": 4,
+    "total_model_forward_calls_per_graph": 96,
+    "metric": "max of4rank means over24target calls"
+  },
+  "setup_measurements": [
+    {
+      "ordinary_plus_compressed_seconds": 1.1809774730354548,
+      "compression_copy_seconds": 0.5686470195651054
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.1809141766279936,
+      "compression_copy_seconds": 0.5685972915962338
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.1751922275871038,
+      "compression_copy_seconds": 0.5683303158730268
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.1743443896993995,
+      "compression_copy_seconds": 0.5683207167312503
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.064199742861092,
+      "compression_copy_seconds": 0.504573262296617
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.0440244898200035,
+      "compression_copy_seconds": 0.5071793729439378
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.0670863976702094,
+      "compression_copy_seconds": 0.5075995968654752
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.043802186846733,
+      "compression_copy_seconds": 0.5070691015571356
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.1809062734246254,
+      "compression_copy_seconds": 0.6039852732792497
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.1807912653312087,
+      "compression_copy_seconds": 0.6039262339472771
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.1930590979754925,
+      "compression_copy_seconds": 0.6042819125577807
+    },
+    {
+      "ordinary_plus_compressed_seconds": 1.1927678026258945,
+      "compression_copy_seconds": 0.6042475765570998
+    }
+  ],
+  "validation_archives": {
+    "replicated_experts_compressed_api_r8_pilot_validated.tar.gz": "6b06d9160d959b07476dfb73101d093d39d90e6afc2ecb65a76f834e5e3acbac",
+    "replicated_experts_compressed_api_r8_screen_validated.tar.gz": "08ccfac7c4451309aa52d4af49a89ae9d645ee153d9f9f9eff0ec9564fcce293",
+    "replicated_experts_compressed_api_r8_confirm_validated.tar.gz": "08f1e8f74fec5422d9b5a3e3ce57d223d13fa7083aea7c23876b94e53a4955da"
+  },
+  "limitations": "Explicit T1 preparedbackend only; adds setup latency and temporarily holds ordinary+compressedmodelowners. CannotcopyfreshEP4inputstothisworkspace forfree; caller stagesactualfreshinputs/routes/probabilities. Group/backend choice mustbe coherent; compressionmethodsetup barrier requiresallworldranks. Driverunsupportedcompressionfails. DefaultnativeotherTs unchanged; T2replication rejected. Profilerisdiagnosticnotacceptance andnot30usproof. No universalroute-performanceclaim.",
+  "no_commit_or_push": true,
+  "archive": "replicated_experts_compressed_selected_r8_validated.tar.gz",
+  "archive_sha256": "89709a0d2d582349cb359e6e32456cea8b34831ab583b740bb13bc5a4a08f88f",
+  "manifest": "work/replicated_experts_compressed_r8_retained_manifest.json",
+  "expected_cubins": "work/replicated_experts_compressed_r8_expected_cubins.json",
+  "deployment_status": "Installed by own PID918066 terminaldead;63source hashes exact; native/default remains exactR6 with R7preparedT1 andnewoptionalcompressedmethod"
+}

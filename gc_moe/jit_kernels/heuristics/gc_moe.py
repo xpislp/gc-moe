@@ -144,7 +144,7 @@ def get_role_config(role: int, block_m: int, num_experts: int,
     # Keep that path within the per-SM register budget.
     routing_warps = (24 if local_experts <= 64 else 12) if block_m >= 96 else 8
     if role == 1 and dispatch_warps is not None:
-        if dispatch_warps not in (8, 12, 16, 24):
+        if dispatch_warps not in (8, 12, 16, 24, 32):
             raise ValueError('unsupported dispatch warp count')
         routing_warps = dispatch_warps
     dispatch_threads = routing_warps * 32 if role == 1 else 128

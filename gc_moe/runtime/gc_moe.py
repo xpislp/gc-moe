@@ -214,9 +214,12 @@ def _launch_order_edge() -> cu.CUgraphEdgeData:
 class _ChildGraph:
     def __init__(self, owner: 'GreenContextPair', binaries: Sequence[RoleBinary],
                  arguments: Sequence[_KernelArgs]):
-        if len(binaries) != 3 or [x.role for x in binaries] != [1, 2, 3]:
+        fused_reduce = [x.role for x in binaries] == [1, 2, 4, 3]
+        if not fused_reduce and [x.role for x in binaries] != [1, 2, 3]:
             raise ValueError('expected dispatch, compute, finalize cubins')
-        if len(arguments) != 3:
+        if fused_reduce and not owner.primary_ctx_roles:
+            raise ValueError('fused I reduction requires the primary context')
+        if len(arguments) != len(binaries):
             raise ValueError('expected one argument vector per role')
         self.graph = None
         self.executable = None
@@ -245,6 +248,8 @@ class _ChildGraph:
                 params.kernel.sharedMemBytes = binary.smem_bytes
                 params.kernel.kernelParams = arguments[index].pointer
                 dependencies = nodes[:2] if index == 2 else []
+                if fused_reduce and index == 3:
+                    dependencies = [nodes[2]]
                 edge_data = None
                 if index == 1 and owner.dispatch_first:
                     # Admit every dispatch CTA before compute can occupy the
@@ -252,7 +257,7 @@ class _ChildGraph:
                     # the compute worker acquires each ready input separately.
                     dependencies = [nodes[0]]
                     edge_data = [_launch_order_edge()]
-                elif index == 2 and owner.finalize_first:
+                elif index == 2 and owner.finalize_first and not fused_reduce:
                     # Admit finalize CTAs while dispatch/compute still run so
                     # their prologue (and SM residency once dispatch retires)
                     # overlaps the compute tail. The finalize kernel keeps its
@@ -429,16 +434,23 @@ class GreenContextPair:
         # A role may have its own CuTe kernel ABI (for example a peer pointer
         # table used by dispatch/epilogue but not the MMA worker). Retain the
         # previous flat-vector form for existing single-rank callers.
-        if len(arguments) == 3 and all(isinstance(item, (tuple, list))
+        if len(arguments) == len(binaries) and all(isinstance(item, (tuple, list))
                                        for item in arguments):
             args = tuple(_KernelArgs(item) for item in arguments)
         else:
             common = _KernelArgs(arguments)
-            args = (common, common, common)
+            args = (common,) * len(binaries)
         key = _child_key(binaries, args)
         graph = self.graphs.get(key)
         if graph is None:
-            graph = _ChildGraph(self, binaries, args)
+            if tuple(binary.role for binary in binaries) == (4, 5):
+                from .split_gc_moe import SplitGraph
+                graph = SplitGraph(self, binaries, args)
+            elif len(binaries) == 1:
+                from .single_gc_moe import SingleGraph
+                graph = SingleGraph(self, binaries, args)
+            else:
+                graph = _ChildGraph(self, binaries, args)
             try:
                 self.graphs[key] = graph
             except Exception:

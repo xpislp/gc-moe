@@ -284,7 +284,7 @@ class GCMoERoleKernel:
                  fast_math: bool = True,
                  has_stats: bool = False,
                  nvlink_timeout_secs: int = DEFAULT_NVLINK_BARRIER_TIMEOUT_SECS,
-                 *, role_config, replica_sp32: bool = False, c_grid_experiment: bool = False, combine_geometry: tuple[int, int, int] | None = None,
+                 *, role_config, finalize_warps: int = 0, replica_sp32: bool = False, c_grid_experiment: bool = False, combine_geometry: tuple[int, int, int] | None = None,
                  routed_weight_linger: bool = False, sf_linger: int = 0, task_k_specialize: bool = False, phase_clone: int = 0,
                  low_latency: bool = False, direct_pull: bool = False, no_ring_reuse: bool = False, l1_group: int = 1, direct_pipeline: bool = False, dispatch_first: bool = False,
                  w2_prefetch: bool = False, w1_prefetch: bool = False,
@@ -311,6 +311,16 @@ class GCMoERoleKernel:
         if not 0 < nvlink_timeout_secs <= 2_147_483_647:
             raise ValueError('NVLink barrier timeout must fit positive INT_MAX seconds')
         if phase_clone not in (0,2):raise ValueError('MMA phase specialization must be 0 or 2')
+        if finalize_warps not in (0, 1, 2, 4, 8):
+            raise ValueError('invalid finalizer warp count')
+        if finalize_warps and not (
+                role == 3 and low_latency and not direct_pull and combine_register and
+                num_ranks == 4 and local_experts == 8 and hidden == 6144 and
+                intermediate == 2048 and shared_experts == 1 and topk == 8 and
+                num_tokens in (1, 2, 4, 8, 16, 32) and not has_stats and not internal_trace):
+            raise ValueError('native finalizer requested outside its supported scope')
+        self.finalize_warps = finalize_warps
+        self.finalize_cleanup_threads = finalize_warps * 32 if finalize_warps else 128
         self.phase_clone = phase_clone if role == 2 else 0
         self.task_k_specialize = task_k_specialize and role == 2
         if c_grid_experiment and (role!=2 or compute_sms != 140):
@@ -478,6 +488,8 @@ class GCMoERoleKernel:
         if low_latency and role == 3 and finalize_output:
             self.finalize_sms = min(compute_sms, max(8,
                 (num_tokens * self.combine_chunks + COMBINE_WARPS - 1) // COMBINE_WARPS))
+        if self.finalize_warps:
+            self.finalize_sms = max(8, (num_tokens * self.combine_chunks + self.finalize_warps - 1) // self.finalize_warps)
         self.shared_layout = role_config.shared_layout
         self.direct_cache = (get_direct_pull_cache_layout(
             self.shared_layout.field_end, block_m, hidden, direct_pipeline)
@@ -890,13 +902,14 @@ class GCMoERoleKernel:
             red_gpu_add_u32(
                 signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4,
                 Uint32(1))
-        warpgroup_reg_dealloc(48 if self.local_experts <= 64 else 96)
+        if cutlass.const_expr(not self.finalize_warps):
+            warpgroup_reg_dealloc(48 if self.local_experts <= 64 else 96)
 
         if block == 0:
             send_off = SIGNAL_OFFSETS['expert_send_count'] // 4
             for expert_iter in cutlass.range(
                     Uint32(tid), Uint32(self.num_ranks * self.local_experts),
-                    128, unroll_full=True):
+                    self.finalize_cleanup_threads, unroll_full=True):
                 expert_idx = Uint32(expert_iter)
                 st_global_u64(signals.iterator + send_off + expert_idx * Uint32(2),
                               Uint64(0))
@@ -912,18 +925,18 @@ class GCMoERoleKernel:
             while shared_block < Uint32((self.capacity + 7) // 8):
                 signals[SIGNAL_OFFSETS['shared_l2_full_count'] // 4 +
                         shared_block] = Uint32(0)
-                shared_block += Uint32(128)
+                shared_block += Uint32(self.finalize_cleanup_threads)
             cute.arch.sync_warp()
         if cutlass.const_expr(self.has_stats):
-            local_expert = block * Uint32(128) + tid
+            local_expert = block * Uint32(self.finalize_cleanup_threads) + tid
             while local_expert < Uint32(self.local_experts):
                 received = Uint32(ld_global_u64(recv_ptr + local_expert * Uint32(2)))
                 red_gpu_add_s32(stats.iterator + local_expert, Int32(received))
-                local_expert += Uint32(self.finalize_sms * 128)
+                local_expert += Uint32((1 if self.finalize_warps else self.finalize_sms) * self.finalize_cleanup_threads)
 
         # The padded expert ranges concatenate to [0,P). Modulo R, their
         # used slots are exactly [0,min(P,R)); clear each of those slots once.
-        ring_block = block * Uint32(128) + tid
+        ring_block = block * Uint32(self.finalize_cleanup_threads) + tid
         while ring_block < min(pool_blocks, Uint32(self.ring_blocks)):
             signals[SIGNAL_OFFSETS['l1_full_count'] // 4 + ring_block] = Uint32(0)
             signals[SIGNAL_OFFSETS['l1_empty_count'] // 4 + ring_block] = Uint32(0)
@@ -931,7 +944,7 @@ class GCMoERoleKernel:
                 signals.iterator + SIGNAL_OFFSETS['l2_full_mask'] // 4 +
                 ring_block * Uint32(2), Uint64(0))
             signals[SIGNAL_OFFSETS['l2_empty_count'] // 4 + ring_block] = Uint32(0)
-            ring_block += Uint32(self.finalize_sms * 128)
+            ring_block += Uint32((1 if self.finalize_warps else self.finalize_sms) * self.finalize_cleanup_threads)
 
         # The former tail NVLink barrier (tag 2) is gone: the receive
         # signals are dual-buffered by recv_parity, so peers' next publish
@@ -1111,7 +1124,8 @@ class GCMoERoleKernel:
                                 block, physical_warp, lane, ready_epoch):
         # Keep rank-level publication and the shared-first reduction order.
         # Only the local contribution read/reduction/store path changes.
-        warpgroup_reg_alloc(self.epi_registers)
+        if cutlass.const_expr(not self.finalize_warps):
+            warpgroup_reg_alloc(self.epi_registers)
         ready = signals.iterator + SIGNAL_OFFSETS['combine_ready_grid_idx'] // 4
         routes = cute.recast_ptr(signals.iterator + self.topk_offset_words, dtype=Uint64)
         combine = cute.recast_ptr(signals.iterator, dtype=Uint8) + Uint64(self.combine_words * 4)
@@ -1172,10 +1186,33 @@ class GCMoERoleKernel:
                     pack_bf16_pair(reduced[j * 8 + 2], reduced[j * 8 + 3]),
                     pack_bf16_pair(reduced[j * 8 + 4], reduced[j * 8 + 5]),
                     pack_bf16_pair(reduced[j * 8 + 6], reduced[j * 8 + 7]))
-            token_chunk += Uint32(self.finalize_sms * COMBINE_WARPS)
+            token_chunk += Uint32(self.finalize_sms * (self.finalize_warps if self.finalize_warps else COMBINE_WARPS))
         if cutlass.const_expr(self.internal_trace):
             if physical_warp == 4 and lane == 0:
                 stamp(signals, 3, block, 11)
+
+    @cute.kernel
+    def native_finalize_kernel(self, signals: cute.Tensor, peer_ptrs: cute.Tensor,
+                               rank_idx: Uint32, num_tokens: Uint32,
+                               tensor_maps: cute.Tensor, y_out: cute.Tensor,
+                               stats: cute.Tensor, activation_clamp: Float32,
+                               activation_alpha: Float32):
+        tid, _, _ = cute.arch.thread_idx()
+        block, _, _ = cute.arch.block_idx()
+        cute.arch.griddepcontrol_wait()
+        epoch = Uint64(ld_volatile_u32(
+            signals.iterator + SIGNAL_OFFSETS['role3_epoch'] // 4))
+        # Full D/C dependencies preserve the original rank-ready publication.
+        # Only block 0 clears metadata; its cleanup strides cover the entire
+        # pool. Every output and the cleanup retire before the next graph call.
+        if block == 0:
+            self._role3_dispatch(
+                signals, peer_ptrs, rank_idx, Uint32(tid), Uint32(0),
+                signals.iterator + SIGNAL_OFFSETS['expert_recv_count_sum'] // 4,
+                stats, epoch)
+        self._role3_combine_register(
+            signals, rank_idx, num_tokens, y_out, block,
+            Uint32(tid // 32 + 4), Uint32(tid % 32), epoch)
 
     @cute.kernel
     def kernel(self, signals: cute.Tensor, peer_ptrs: cute.Tensor,
@@ -3523,6 +3560,11 @@ class GCMoERoleKernel:
                     grid=(self.compute_sms, 1, 1), block=(384, 1, 1),
                     max_number_threads=(384, 1, 1),
                     cluster=(2, 1, 1), min_blocks_per_mp=1)
+        elif cutlass.const_expr(self.finalize_warps):
+            self.native_finalize_kernel(signals,peer_ptrs,rank_idx,num_tokens,tensor_maps,
+                                        y_out,stats,activation_clamp,activation_alpha).launch(
+                grid=(self.finalize_sms,1,1),block=(self.finalize_warps*32,1,1),
+                max_number_threads=(self.finalize_warps*32,1,1),min_blocks_per_mp=1)
         else:
             if cutlass.const_expr(self.finalize_output):
                 if cutlass.const_expr(activation_clamp is None and activation_alpha is None):

@@ -23,6 +23,7 @@ from ...common.tma_copy import use_small_tile_path
 from ...impls.sm100_fp8_fp4_gc_moe import GCMoERoleKernel
 from ...layout.gc_moe import (
     MAX_RANKS,
+    TOKEN_ALIGNMENT,
     align,
     ceil_div,
 )
@@ -982,7 +983,27 @@ def prepare_role_binaries(config, y: torch.Tensor,
         raise ValueError('C grid requires native K-specialized EP4 GLM')
     compute_grid=compute_grid_requested or context.compute_sms
     _check_ring_capacity(config,sym_buffer,compute_grid)
-    key = (key, replica_register, replica_sp32, compute_grid_request,compute_compressed_scope,compute_grid_requested,compute_grid,dispatch_grid_request,dispatch_grid_requested, dispatch_mask,dispatch_grid, phase_clone, task_k_specialize, low_latency, direct_pull, no_ring_reuse, combine_register, l1_group, direct_pipeline,
+    finalize_request = os.environ.get('GC_MOE_LL_FINALIZE_WARPS', 'auto') if low_latency else '0'
+    if finalize_request not in ('auto', '0', '1', '2', '4', '8'):
+        raise ValueError('native finalizer warp count must be auto, 0, 1, 2, 4, or 8')
+    finalize_scope = (phase_scope and phase_clone == 2 and combine_register and
+                      context.primary_ctx_roles and context.dispatch_first and
+                      not context.finalize_first and sym_buffer.group.size() == 4)
+    # Fresh forward/reverse captures confirmed T32 only. Retain the native
+    # rank-ready protocol and both original producer binaries. Other token
+    # counts, larger capacity pools, and VMM storage keep the R8 finalizer.
+    # GCSymmBuffer rounds requested capacity up to TOKEN_ALIGNMENT (1920);
+    # all measured T1..T32 allocations used this minimum aligned pool.
+    native_finalize_scope = (finalize_scope and compute_grid == 144 and
+        config.block_m == (32 if config.tokens == 32 else 16) and
+        sym_buffer.num_max_tokens_per_rank == TOKEN_ALIGNMENT and
+        dispatch_grid == (4 if config.tokens == 2 else 8) and
+        all(getattr(tensor, '_gc_vmm_info', None) is None for tensor in weights))
+    finalize_warps = ({32: 4}.get(config.tokens, 0) if native_finalize_scope else 0) \
+        if finalize_request == 'auto' else int(finalize_request)
+    if finalize_warps and not finalize_scope:
+        raise ValueError('native finalizer requires the R8 EP4 register path')
+    key = (key, finalize_warps, replica_register, replica_sp32, compute_grid_request,compute_compressed_scope,compute_grid_requested,compute_grid,dispatch_grid_request,dispatch_grid_requested, dispatch_mask,dispatch_grid, phase_clone, task_k_specialize, low_latency, direct_pull, no_ring_reuse, combine_register, l1_group, direct_pipeline,
            context.dispatch_first, context.finalize_first, w2_prefetch,
            w1_prefetch, w1_prefetch_experts, sched_trace, b_ahead, fast_pub,
            pub_merge, w1_warmup, w1_warmup_k, inc_sched, pub_nosync, dense, dense_shared_a, dense_overlap, dense_bulk, dense_cohort, dense_ack, internal_trace, reg_scatter, static_experts, static_prefill, static_tail, destination_gather)
@@ -1036,7 +1057,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                         sched_incremental=inc_sched,
                         pub_nosync=pub_nosync,
                         dense=dense, dense_shared_a=dense_shared_a, dense_overlap=dense_overlap, dense_bulk=dense_bulk, dense_cohort=dense_cohort, dense_ack=dense_ack, internal_trace=internal_trace,
-                        role_config=role_configs[index], replica_sp32=replica_sp32 and task_k_specialize and role!=1, c_grid_experiment=role==2 and compute_grid!=context.compute_sms,
+                        role_config=role_configs[index], finalize_warps=finalize_warps if role==3 else 0, replica_sp32=replica_sp32 and task_k_specialize and role!=1, c_grid_experiment=role==2 and compute_grid!=context.compute_sms,
                         combine_geometry=combine_geometry if role == 3 else None)
                     role_kernels.append(role_kernel)
                 binary_key = _binary_key(
@@ -1080,8 +1101,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
                                 ptxas_options=compiler_identity.ptxas_options))
                         role_config = role_configs[index]
                         compiled_binaries.append(RoleBinary(
-                            role, cubin, role_kernel.smem_bytes if destination_gather and role == 1 else role_config.dynamic_smem,
-                            role_config.threads,
+                            role, cubin, 0 if role_kernel.finalize_warps else role_kernel.smem_bytes if destination_gather and role == 1 else role_config.dynamic_smem,
+                            role_kernel.finalize_warps*32 if role_kernel.finalize_warps else role_config.threads,
                             dispatch_grid if role == 1 else
                             compute_grid if role == 2 else
                             role_kernel.finalize_sms))

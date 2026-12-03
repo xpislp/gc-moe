@@ -284,7 +284,7 @@ class GCMoERoleKernel:
                  fast_math: bool = True,
                  has_stats: bool = False,
                  nvlink_timeout_secs: int = DEFAULT_NVLINK_BARRIER_TIMEOUT_SECS,
-                 *, role_config, replica_sp32: bool = False, c_grid_experiment: bool = False, combine_geometry: tuple[int, int, int] | None = None,
+                 *, role_config, lean_finalize: bool = False, rank_early: bool = False, replica_sp32: bool = False, c_grid_experiment: bool = False, combine_geometry: tuple[int, int, int] | None = None,
                  routed_weight_linger: bool = False, sf_linger: int = 0, task_k_specialize: bool = False, phase_clone: int = 0,
                  low_latency: bool = False, direct_pull: bool = False, no_ring_reuse: bool = False, l1_group: int = 1, direct_pipeline: bool = False, dispatch_first: bool = False,
                  w2_prefetch: bool = False, w1_prefetch: bool = False,
@@ -313,6 +313,16 @@ class GCMoERoleKernel:
         if phase_clone not in (0,2):raise ValueError('MMA phase specialization must be 0 or 2')
         self.phase_clone = phase_clone if role == 2 else 0
         self.task_k_specialize = task_k_specialize and role == 2
+        # T32 register combine has no shared-memory consumers. Its cleanup
+        # fits CTA0, and ptxas can allocate the actual live register count.
+        self.lean_finalize = lean_finalize
+        if lean_finalize:
+            assert role == 3 and combine_register and not rank_early and not has_stats
+            assert num_ranks == 4 and num_tokens == block_m == 32 and local_experts == 8
+            assert hidden == 6144 and intermediate == 2048 and topk == 8 and shared_experts == 1
+        self.rank_early = rank_early
+        if rank_early and (role!=3 or not combine_register or shared_experts!=1 or num_ranks!=4):
+            raise ValueError('early rank consumer requires EP4 shared register combine')
         if c_grid_experiment and (role!=2 or compute_sms != 140):
             raise ValueError('specialized C grid requires compute role and 140 CTAs')
         if replica_sp32 and (role not in (2,3) or num_ranks!=1 or local_experts!=32 or num_tokens!=1 or block_m!=16 or compute_sms!=144 or c_grid_experiment or not task_k_specialize or phase_clone!=2):
@@ -890,7 +900,8 @@ class GCMoERoleKernel:
             red_gpu_add_u32(
                 signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4,
                 Uint32(1))
-        warpgroup_reg_dealloc(48 if self.local_experts <= 64 else 96)
+        if cutlass.const_expr(not self.rank_early and not self.lean_finalize):
+            warpgroup_reg_dealloc(48 if self.local_experts <= 64 else 96)
 
         if block == 0:
             send_off = SIGNAL_OFFSETS['expert_send_count'] // 4
@@ -1111,7 +1122,8 @@ class GCMoERoleKernel:
                                 block, physical_warp, lane, ready_epoch):
         # Keep rank-level publication and the shared-first reduction order.
         # Only the local contribution read/reduction/store path changes.
-        warpgroup_reg_alloc(self.epi_registers)
+        if cutlass.const_expr(not self.lean_finalize):
+            warpgroup_reg_alloc(self.epi_registers)
         ready = signals.iterator + SIGNAL_OFFSETS['combine_ready_grid_idx'] // 4
         routes = cute.recast_ptr(signals.iterator + self.topk_offset_words, dtype=Uint64)
         combine = cute.recast_ptr(signals.iterator, dtype=Uint8) + Uint64(self.combine_words * 4)
@@ -1176,6 +1188,73 @@ class GCMoERoleKernel:
         if cutlass.const_expr(self.internal_trace):
             if physical_warp == 4 and lane == 0:
                 stamp(signals, 3, block, 11)
+
+    @cute.jit
+    def _role3_combine_ready_rank(self, signals, rank_idx, num_tokens, y_out,
+                                  block, physical_warp, lane, ready_epoch):
+        # Only consume existing rank-ready publications. D/C and their stores
+        # are unchanged; there is no new flag, epoch, map, or flag cleanup.
+        warpgroup_reg_alloc(self.epi_registers)
+        ready = signals.iterator + SIGNAL_OFFSETS['combine_ready_grid_idx'] // 4
+        routes = cute.recast_ptr(signals.iterator + self.topk_offset_words, dtype=Uint64)
+        combine = cute.recast_ptr(signals.iterator, dtype=Uint8) + Uint64(self.combine_words * 4)
+        output = cute.recast_ptr(y_out.iterator, dtype=Uint8)
+        slots = [self.topk] + list(range(self.topk))
+        token_chunk = Uint32(physical_warp - 4) * Uint32(self.finalize_sms) + block
+        while token_chunk < num_tokens * Uint32(self.combine_chunks):
+            token = token_chunk // Uint32(self.combine_chunks)
+            chunk = token_chunk % Uint32(self.combine_chunks)
+            lane_valid = False
+            peer = Uint32(0)
+            if lane < self.topk:
+                expert = routes[token * Uint32(self.topk) + lane]
+                lane_valid = expert < Uint64(self.num_ranks * self.local_experts)
+                if lane_valid:peer = Uint32(expert) // Uint32(self.local_experts)
+            if lane == self.topk:
+                lane_valid = True
+                peer = rank_idx
+            owner_bit = Uint32(0)
+            if lane_valid:
+                owner_bit = Uint32(1) << peer
+            pending = cute.arch.warp_redux_sync(owner_bit, 'or')
+            reduced = cute.make_rmem_tensor((self.combine_uint4_per_lane * 8,), Float32)
+            gathered = cute.make_rmem_tensor((len(slots), self.combine_uint4_per_lane, 4), Uint32)
+            for index in cutlass.range_constexpr(self.combine_uint4_per_lane * 8):
+                reduced[index] = Float32(0)
+            while pending != Uint32(0):
+                owner_ready = False
+                if lane < Uint32(self.num_ranks):
+                    if (pending & (Uint32(1) << lane)) != Uint32(0):
+                        owner_ready = ld_acquire_sys_u64(ready + lane * Uint32(2)) == ready_epoch
+                arrived = Uint32(cute.arch.vote_ballot_sync(owner_ready))
+                available = Uint32(cute.arch.vote_ballot_sync(lane_valid and
+                    (arrived & (Uint32(1) << peer)) != Uint32(0)))
+                cute.arch.sync_warp()
+                if available != Uint32(0):
+                    for g in cutlass.range_constexpr(len(slots)):
+                        if (available & Uint32(1 << slots[g])) != Uint32(0):
+                            for j in cutlass.range_constexpr(self.combine_uint4_per_lane):
+                                src = cute.recast_ptr(combine + (Uint64(slots[g]) * Uint64(self.capacity) + Uint64(token)) * Uint64(self.hidden * 2) + Uint64(chunk) * Uint64(self.combine_chunk_bytes) + Uint64((j * 32 + lane) * 16), dtype=Uint32)
+                                words = ld_global_u32x4(src)
+                                for q in cutlass.range_constexpr(4):
+                                    gathered[g,j,q] = words[q]
+                    # Preserve the original batched-load then reduce path for all
+                    # slots available in this poll, including the all-ready case.
+                    for g in cutlass.range_constexpr(len(slots)):
+                        if (available & Uint32(1 << slots[g])) != Uint32(0):
+                            for j in cutlass.range_constexpr(self.combine_uint4_per_lane):
+                                for q in cutlass.range_constexpr(4):
+                                    packed = gathered[g,j,q]
+                                    reduced[j*8+q*2] = accumulate_bf16_into_f32(reduced[j*8+q*2], Uint16(packed&Uint32(0xffff)))
+                                    reduced[j*8+q*2+1] = accumulate_bf16_into_f32(reduced[j*8+q*2+1], Uint16(packed>>Uint32(16)))
+                pending &= ~arrived
+            for j in cutlass.range_constexpr(self.combine_uint4_per_lane):
+                dst = cute.recast_ptr(output + Uint64(token) * Uint64(self.hidden * 2) + Uint64(chunk) * Uint64(self.combine_chunk_bytes) + Uint64((j * 32 + lane) * 16), dtype=Uint32)
+                st_global_u32x4(dst, pack_bf16_pair(reduced[j*8],reduced[j*8+1]),
+                    pack_bf16_pair(reduced[j*8+2],reduced[j*8+3]),
+                    pack_bf16_pair(reduced[j*8+4],reduced[j*8+5]),
+                    pack_bf16_pair(reduced[j*8+6],reduced[j*8+7]))
+            token_chunk += Uint32(self.finalize_sms * COMBINE_WARPS)
 
     @cute.kernel
     def kernel(self, signals: cute.Tensor, peer_ptrs: cute.Tensor,
@@ -3428,7 +3507,7 @@ class GCMoERoleKernel:
             # warp-owned barriers; legacy paths retain the whole-CTA join.
             combine_smem = cute.recast_ptr(signals.iterator, dtype=Uint8)
             combine_bars = cute.recast_ptr(signals.iterator, dtype=Uint64)
-            if cutlass.const_expr(self.finalize_output):
+            if cutlass.const_expr(self.finalize_output and not self.lean_finalize):
                 # One fetch plane per combine slot; the output plane aliases
                 # slot 0. Both live inside the role3 reusable prefix.
                 if cutlass.const_expr(external_slab is None):
@@ -3439,7 +3518,7 @@ class GCMoERoleKernel:
                 combine_bars = cute.recast_ptr(
                     combine_smem + self.shared_layout.combine_bars, dtype=Uint64)
                 if cutlass.const_expr(self.shared_experts > 0):
-                    cute.arch.griddepcontrol_wait()
+                    if cutlass.const_expr(not self.rank_early):cute.arch.griddepcontrol_wait()
                 else:
                     self._initialize_shared_storage(
                         combine_smem, Uint32(physical_warp), Uint32(lane))
@@ -3452,11 +3531,25 @@ class GCMoERoleKernel:
             recv_off = SIGNAL_OFFSETS['expert_recv_count_sum'] // 4
             recv_ptr = signals.iterator + recv_off
             if physical_warp < 4:
-                self._role3_dispatch(signals, peer_ptrs, rank_idx,
-                                     Uint32(tid), Uint32(block),
-                                     recv_ptr, stats, ready_epoch)
+                if cutlass.const_expr(self.lean_finalize):
+                    # The validated decode pool has at most 40 blocks, all
+                    # covered by CTA0's 128 cleanup threads.
+                    if block == Uint32(0):
+                        cute.arch.griddepcontrol_wait()
+                        self._role3_dispatch(signals, peer_ptrs, rank_idx,
+                            Uint32(tid), Uint32(block), recv_ptr, stats, ready_epoch)
+                else:
+                    if cutlass.const_expr(self.rank_early):
+                        warpgroup_reg_dealloc(48 if self.local_experts <= 64 else 96)
+                        cute.arch.griddepcontrol_wait()
+                    self._role3_dispatch(signals, peer_ptrs, rank_idx,
+                                         Uint32(tid), Uint32(block),
+                                         recv_ptr, stats, ready_epoch)
             else:
-                if cutlass.const_expr(self.combine_register > 0):
+                if cutlass.const_expr(self.rank_early):
+                    self._role3_combine_ready_rank(signals, rank_idx, num_tokens, y_out,
+                                                  block, physical_warp, lane, ready_epoch)
+                elif cutlass.const_expr(self.combine_register > 0):
                     self._role3_combine_register(signals, rank_idx, num_tokens, y_out,
                                                 block, physical_warp, lane, ready_epoch)
                 else:

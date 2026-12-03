@@ -636,7 +636,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
                           l2_weights: tuple[torch.Tensor, torch.Tensor],
                           sym_buffer, shared_l1_weights=None,
                           shared_l2_weights=None, stats=None,
-                          context=None, *, low_latency=False, direct_pull=False):
+                          context=None, *, low_latency=False, direct_pull=False,
+                          combine_early=False):
     """Encode live maps once per pointer set and compile each role once/shape."""
     _check_supported(config, sym_buffer)
     pipeline_mode = os.environ.get('GC_MOE_LL_DIRECT_PIPELINE', '1')
@@ -981,8 +982,18 @@ def prepare_role_binaries(config, y: torch.Tensor,
     if compute_grid_requested and not (phase_scope and phase_clone==2):
         raise ValueError('C grid requires native K-specialized EP4 GLM')
     compute_grid=compute_grid_requested or context.compute_sms
+    if combine_early and not (phase_scope and combine_register and context.finalize_first):
+        raise ValueError('early combine requires native EP4 register combine and early admission')
     _check_ring_capacity(config,sym_buffer,compute_grid)
-    key = (key, replica_register, replica_sp32, compute_grid_request,compute_compressed_scope,compute_grid_requested,compute_grid,dispatch_grid_request,dispatch_grid_requested, dispatch_mask,dispatch_grid, phase_clone, task_k_specialize, low_latency, direct_pull, no_ring_reuse, combine_register, l1_group, direct_pipeline,
+    # Four forward/reverse captures reproduced a small T32 finalize gain.
+    # Keep every other shape and early-combine policy unchanged; 0 is an
+    # opt-out for paired regression measurements.
+    lean_finalize = (phase_scope and phase_clone == 2 and config.tokens == config.block_m == 32 and
+                     compute_grid == 144 and dispatch_grid == 8 and
+                     combine_geometry == (24, 512, 1) and combine_register and
+                     not context.finalize_first and not combine_early and
+                     os.environ.get('GC_MOE_LL_LEAN_FINALIZE', '1') == '1')
+    key = (key, lean_finalize, combine_early, replica_register, replica_sp32, compute_grid_request,compute_compressed_scope,compute_grid_requested,compute_grid,dispatch_grid_request,dispatch_grid_requested, dispatch_mask,dispatch_grid, phase_clone, task_k_specialize, low_latency, direct_pull, no_ring_reuse, combine_register, l1_group, direct_pipeline,
            context.dispatch_first, context.finalize_first, w2_prefetch,
            w1_prefetch, w1_prefetch_experts, sched_trace, b_ahead, fast_pub,
            pub_merge, w1_warmup, w1_warmup_k, inc_sched, pub_nosync, dense, dense_shared_a, dense_overlap, dense_bulk, dense_cohort, dense_ack, internal_trace, reg_scatter, static_experts, static_prefill, static_tail, destination_gather)
@@ -1036,7 +1047,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                         sched_incremental=inc_sched,
                         pub_nosync=pub_nosync,
                         dense=dense, dense_shared_a=dense_shared_a, dense_overlap=dense_overlap, dense_bulk=dense_bulk, dense_cohort=dense_cohort, dense_ack=dense_ack, internal_trace=internal_trace,
-                        role_config=role_configs[index], replica_sp32=replica_sp32 and task_k_specialize and role!=1, c_grid_experiment=role==2 and compute_grid!=context.compute_sms,
+                        role_config=role_configs[index], lean_finalize=lean_finalize and role==3, rank_early=combine_early and role==3, replica_sp32=replica_sp32 and task_k_specialize and role!=1, c_grid_experiment=role==2 and compute_grid!=context.compute_sms,
                         combine_geometry=combine_geometry if role == 3 else None)
                     role_kernels.append(role_kernel)
                 binary_key = _binary_key(
@@ -1080,7 +1091,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                                 ptxas_options=compiler_identity.ptxas_options))
                         role_config = role_configs[index]
                         compiled_binaries.append(RoleBinary(
-                            role, cubin, role_kernel.smem_bytes if destination_gather and role == 1 else role_config.dynamic_smem,
+                            role, cubin, 0 if lean_finalize and role==3 else role_kernel.smem_bytes if destination_gather and role == 1 else role_config.dynamic_smem,
                             role_config.threads,
                             dispatch_grid if role == 1 else
                             compute_grid if role == 2 else
@@ -1156,24 +1167,43 @@ def launch_gc_moe_ll(config, y, l1_weights, l2_weights, sym_buffer,
     tuning = os.environ.get('GC_MOE_LL_TUNING', '1')
     if tuning not in ('0', '1'):
         raise ValueError('GC_MOE_LL_TUNING must be 0 or 1')
-    finalize_env = os.environ.get('GC_MOE_LL_FINALIZE_FIRST', '0')
-    if finalize_env not in ('0', '1'):
-        raise ValueError('GC_MOE_LL_FINALIZE_FIRST must be 0 or 1')
-    # Early finalize-grid admission measured 1-2% slower at T<=8 and neutral
-    # at larger T on the GLM shapes, so it stays opt-in. The kernels are
-    # unchanged either way; the finalize role keeps its griddepcontrol wait.
-    finalize_first = finalize_env == '1' and not direct_pull
     # Measured GLM decode geometry; other shapes/direct-pull retain their
     # existing launch policy. Disable for controlled legacy-LL comparisons.
     dispatch_first = (tuning == '1' and not direct_pull and
                       config.hidden == 6144 and config.intermediate == 2048 and
                       (config.local_experts == 8 or (os.environ.get('GC_MOE_LL_SP32','0')=='1' and sym_buffer.group.size()==1 and config.local_experts==32 and config.tokens==1)) and sym_buffer.num_topk == 8 and
                       config.shared_experts == 1 and 0 < config.tokens <= 32)
+    # Defaults verified with external events around each target forward.
+    # Keep experimental geometries and VMM allocations on their existing path.
+    overlap_scope = (dispatch_first and stats is None and sym_buffer.group.size()==4 and
+        config.local_experts==8 and config.intermediate==2048 and config.shared_weight_gran_k==128 and
+        config.tokens in (1,2,4,8,16,32) and config.block_m==(32 if config.tokens==32 else 16) and
+        shared_l1_weights is not None and shared_l2_weights is not None and
+        not any(getattr(t,'_gc_vmm_info',None) is not None for pair in
+                (l1_weights,l2_weights,shared_l1_weights,shared_l2_weights) for t in pair) and
+        all(os.environ.get(n,'0')=='0' for n in ('GC_MOE_LL_USE_GREEN','GC_MOE_LL_DENSE',
+            'GC_MOE_LL_STATIC_EXPERTS','GC_MOE_LL_STATIC_PREFILL','GC_MOE_LL_DEST_GATHER',
+            'GC_MOE_LL_INC_SCHED','GC_MOE_LL_INTERNAL_TRACE','GC_MOE_LL_SCHED_TRACE',
+            'GC_MOE_LL_W1_PREFETCH','GC_MOE_LL_W2_PREFETCH','GC_MOE_LL_W1_WARMUP')) and
+        os.environ.get('GC_MOE_LL_TASK_K_SPECIALIZE','auto') in ('auto','1') and
+        os.environ.get('GC_MOE_LL_PHASE_CLONE','auto') in ('auto','2') and
+        os.environ.get('GC_MOE_LL_COMBINE_REGISTER','auto') in ('auto','1') and
+        os.environ.get('GC_MOE_LL_C_GRID','auto') in ('auto','0','144'))
+    combine_env = os.environ.get('GC_MOE_LL_COMBINE_EARLY',
+        '1' if overlap_scope and config.tokens in (1,2) else '0')
+    if combine_env not in ('0','1'):
+        raise ValueError('GC_MOE_LL_COMBINE_EARLY must be 0 or 1')
+    finalize_default = (overlap_scope and config.tokens in (4,8,16)) or combine_env == '1'
+    finalize_env = os.environ.get('GC_MOE_LL_FINALIZE_FIRST', '1' if finalize_default else '0')
+    if finalize_env not in ('0', '1'):
+        raise ValueError('GC_MOE_LL_FINALIZE_FIRST must be 0 or 1')
+    finalize_first = finalize_env == '1' and not direct_pull
     context = get_context(num_ranks=sym_buffer.group.size(), low_latency=True,
                           ll_dispatch_sms=route_grid, ll_dispatch_first=dispatch_first,
                           ll_finalize_first=finalize_first)
     binaries, arguments = prepare_role_binaries(
         config, y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights, stats, context,
-        low_latency=True, direct_pull=direct_pull)
+        low_latency=True, direct_pull=direct_pull,
+        combine_early=combine_env == '1' and finalize_first)
     context.launch(binaries, arguments)

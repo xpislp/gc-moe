@@ -258,13 +258,11 @@ class _ChildGraph:
                     dependencies = [nodes[0]]
                     edge_data = [_launch_order_edge()]
                 elif index == 2 and owner.finalize_first and not fused_reduce:
-                    # Admit finalize CTAs while dispatch/compute still run so
-                    # their prologue (and SM residency once dispatch retires)
-                    # overlaps the compute tail. The finalize kernel keeps its
-                    # griddepcontrol wait, so it still observes full
-                    # predecessor completion before consuming any signal.
+                    # D completion initializes the immutable finalize epoch.
+                    # C launch ordering admits F early; its selected consumer
+                    # checks readiness, while cleanup still waits for C.
                     dependencies = nodes[:2]
-                    edge_data = [_launch_order_edge(), _launch_order_edge()]
+                    edge_data = [cu.CUgraphEdgeData(), _launch_order_edge()]
                 node = _ok(cu.cuGraphAddNode(self.graph, dependencies, edge_data,
                                              len(dependencies), params))
                 if index == 1:

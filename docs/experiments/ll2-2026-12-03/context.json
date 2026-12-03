@@ -1,0 +1,194 @@
+{
+  "saved_date": "2026-12-03",
+  "status": "experiment paused by user to save context and create/push continuation branch; no further GPU experiments launched",
+  "continuation_branch": "fp8_fp4_ll_2",
+  "remote_repository": "https://github.com/xpislp/gc-moe.git",
+  "base_commit": "7449ed6a6ea1b71e3b377f0abe385227f5dc58f4",
+  "goal": "Reduce GC MoE low-latency decode latency; overlap shared/dispatch and W2/combine with minimal synchronization, measure real end-to-end gains.",
+  "retained_changes": [
+    {
+      "scope": "EP4 GLM native T1/T2",
+      "change": "Early finalize admission and rank-ready register combine; consume only relevant ready ranks; cleanup remains ordered after compute.",
+      "evidence": "ready_retained97_v1_evidence.json",
+      "paired_deltas_us": {
+        "T1": [
+          -0.3173449493,
+          -0.3677748846
+        ],
+        "T2": [
+          -0.1494547946,
+          -0.3189095426
+        ]
+      }
+    },
+    {
+      "scope": "EP4 GLM native T4/T8/T16",
+      "change": "Early finalize admission with dispatch completion dependency and compute launch-order dependency.",
+      "evidence": "rank_retained97_v1_evidence.json",
+      "paired_deltas_us": {
+        "T4": [
+          -0.516448318,
+          -0.572218848
+        ],
+        "T8": [
+          -0.174054599,
+          -0.508371885
+        ],
+        "T16": [
+          -0.105803224,
+          -0.327071268
+        ]
+      }
+    },
+    {
+      "scope": "EP4 GLM native T32, default geometry only",
+      "change": "Lean finalize: no unused shared-memory allocation/register redistribution, CTA0-only bounded cleanup.",
+      "evidence": "lean_retained97_v3_evidence.json",
+      "paired_deltas_us": [
+        -0.219751973,
+        -0.227702417
+      ]
+    }
+  ],
+  "benchmark_contract": {
+    "shape": "EP4; T32 per rank; H6144 I2048; 8 local routed experts; topk8; shared1; BM32",
+    "timing": "24 target calls, each preceded by 3 calls at rotated weight addresses; target-only external CUDA events; max across four ranks; reversed capture order A/B and null aliases; 121 windows per capture for current experiments. Rank-admission evidence used 61 windows.",
+    "profiling": "Separate instrumented replay; internal envelopes include waits/epilogues and are not formal benchmark means. Never subtract globaltimer across different GPUs.",
+    "sharing": "Wait for complete foreign suites, including launcher gaps. Exclusive lock plus foreign GPU PID detection. Discard overlapping runs."
+  },
+  "previous_experiment": {
+    "name": "fused_expert97_dense_run_v7",
+    "implementation": "Expert-ready publication with retired-CTA consumer; no real early consumer availability until CTA finishes native tasks.",
+    "formal_us": {
+      "baseline": [
+        49.86198953,
+        49.8519949
+      ],
+      "candidate": [
+        52.70703573,
+        52.67603863
+      ]
+    },
+    "retained": false
+  },
+  "current_experiment": {
+    "name": "idle_tiles97_run_v6",
+    "gpu_status": "complete; formal and diagnostic complete; no owned GPU jobs remain",
+    "implementation": [
+      "Native 144 CTAs / 384 threads / 2-CTA clusters retained.",
+      "Use warp 2/3 of 64 follower CTAs (128 existing idle warps) after their initialization, while other warps keep computing.",
+      "Each warp owns two tokens x six N128 output tiles; six independent pending masks packed into 54 bits; 48 FP32 accumulators per lane; no output atomics or global partial accumulators.",
+      "W2 existing epilogue join publishes per-token/slot/tile generation directly to destination; no expert relay or rank-ready wait.",
+      "Consumer branch placed after compute branches so compute temporary values are dead; idle warps reach it directly, without waiting for other warps.",
+      "All-CTA retirement proof covers compute and consumers before cleanup; final cluster synchronization protects lifetime."
+    ],
+    "resources": {
+      "fused_REG": 168,
+      "fused_STACK": 0,
+      "fused_LOCAL": 0,
+      "smem_bytes": 224148,
+      "non_epilogue_register_budget": 88,
+      "epilogue_register_budget": 208,
+      "cta_register_budget": 64512,
+      "dispatch_STACK": 24,
+      "dispatch_note": "Same as native dispatch; no added dispatch stack in v6."
+    },
+    "correctness": {
+      "checks": 21,
+      "max_relative_l2": 0.0,
+      "max_relative_peak": 0.0
+    },
+    "formal_rows": [
+      {
+        "mode": 3,
+        "T": 32,
+        "capture": "A",
+        "baseline_us": 49.860071954648355,
+        "candidate_us": 69.7395980771908,
+        "delta_us": 19.87952612254245,
+        "median_delta_us": 19.8960018157959,
+        "null_baseline_us": -0.09365283556220945,
+        "null_candidate_us": -0.0335976466659672,
+        "n": 121
+      },
+      {
+        "mode": 3,
+        "T": 32,
+        "capture": "B",
+        "baseline_us": 49.800253954800695,
+        "candidate_us": 69.56911872044083,
+        "delta_us": 19.76886476564013,
+        "median_delta_us": 19.777997970581055,
+        "null_baseline_us": -0.08037444185619512,
+        "null_candidate_us": -0.10515726893401343,
+        "n": 121
+      }
+    ],
+    "retained": false,
+    "cubin_sha256": "c4dd72099fd43ff32265130f7c4a6afa59bc4ab6b44ce68eda87117d7e50f130",
+    "diagnostic_cubin_sha256": "aebfb1d48b568dbc39aa5433c33b5ff19556090ec4f16e4a5e439804e7393675"
+  },
+  "latest_diagnostic_finding": {
+    "rank": 0,
+    "baseline_routed_w2_end_us": 39.36,
+    "candidate_routed_w2_end_us": 52.736,
+    "candidate_first_sampled_routed_accumulation_us": 34.496,
+    "candidate_first_sampled_shared_accumulation_us": 17.216,
+    "baseline_shared_w2_end_us": 14.304,
+    "candidate_shared_w2_end_us": 20.672,
+    "candidate_combine_last_sample_us": 64.8,
+    "interpretation": "Real consumption/computation overlap is observed, but W2 epilogue completion and total latency regress. Publication/polling contention is a hypothesis, not yet isolated.",
+    "parser_note": "Candidate role3 uses only rows0..127 and slots0,1,2,3,5,11. Other slots contain stale baseline trace values and must be excluded."
+  },
+  "unfinished_candidates": [
+    {
+      "name": "idle_tiles97_pool_v7",
+      "gpu_tested": false,
+      "change": "Publish one ready per pool MxN128 block to four ranks, replacing per-token publications. Dispatch sends one encoded pool mapping per routed token. Consumer maps its token/slot to a pool tile.",
+      "fused_sha256": "00d87b8cdeeb34e15e8b98ecbf476be20000390c5319ab1ea449ca688c902d28",
+      "fused_STACK": 0,
+      "dispatch_sha256": "e895054bfeb6d5cec1f457b77bcde35b1bde73010e4de78b98a184d2e2bde015",
+      "dispatch_STACK": 24,
+      "note": "CPU compilation only; runtime correctness and performance unknown."
+    },
+    {
+      "name": "idle_tiles97_pool_v8",
+      "gpu_tested": false,
+      "change": "Move unresolved pool mapping polling out of the six-tile inner loop, so each mapping is polled once per sweep.",
+      "fused_sha256": "7299bb61515f0a1eb1fbdc805d8217f6f3d0dd61e4b8768bf108e26320eb3a60",
+      "fused_STACK": 8,
+      "fused_LOCAL": 0,
+      "dispatch_sha256": "e895054bfeb6d5cec1f457b77bcde35b1bde73010e4de78b98a184d2e2bde015",
+      "note": "Preflight found new stack use; DO NOT benchmark this version as optimized until spill is understood/eliminated. No GPU driver launched."
+    }
+  ],
+  "resume_order": [
+    "Continue on fp8_fp4_ll_2; do not replace retained defaults with known regressions.",
+    "Read current same-replay diagnostic to distinguish routed-W2 slowdown, flag publication cost and consumer overhead.",
+    "Review pool-v7 and pool-v8 differences; resolve v8 stack use before any GPU timing, or use the no-spill v7 control.",
+    "Recheck resources, mapping generations, memory ordering, buffer bounds and residency.",
+    "Wait for whole foreign GPU suite to end; run correctness before unchanged A/B timing and diagnostic.",
+    "Retain only measured gains; do not infer the overlap idea is invalid from a slower implementation."
+  ],
+  "patch_application": "Experimental patches are alternatives against the retained code on this branch, not additive. Use git apply --check first. They are archived only; not default code.",
+  "patches": [
+    {
+      "file": "idle_tiles97_run_v6.patch",
+      "sha256": "7b1c35555b72a7aa803baee457b4d52f6c7084675cffcb9703a96101bb196d86"
+    },
+    {
+      "file": "idle_tiles97_pool_v7.patch",
+      "sha256": "a2647b1b4cb7f11fdb02a9119571a1f5d9ecf4eb9ed0c4213a0b4443b89268b4"
+    },
+    {
+      "file": "idle_tiles97_pool_v8.patch",
+      "sha256": "42cfb67536c5915ab31ee309c61c67a45890c8c93bde3059b7a0d28f28d952e4"
+    }
+  ],
+  "constraints": [
+    "Do not add unnecessary queues, variables, synchronization or generic machinery.",
+    "Preserve timing method and report waiting time explicitly.",
+    "This user request authorizes pushing the saved/retained work to fp8_fp4_ll_2; do not push to fp8fp4_ll.",
+    "No more tests during this save-and-push task."
+  ]
+}

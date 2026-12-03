@@ -1,0 +1,924 @@
+--- a/gc_moe/ptx/utils.py
++++ b/gc_moe/ptx/utils.py
+@@ -29,14 +29,14 @@
+ 
+ 
+ @dsl_user_op
+-def sync_aligned(num_threads: cutlass.Constexpr, barrier_idx, *, loc=None, ip=None) -> None:
++def sync_aligned(num_threads: cutlass.Constexpr, barrier_idx, *, memory_clobber: cutlass.Constexpr = False, loc=None, ip=None) -> None:
+     """Synchronize an aligned thread group with a static or runtime barrier ID."""
+     if isinstance(barrier_idx, int):
+-        llvm.inline_asm(None, [], f'bar.sync {barrier_idx}, {num_threads};', '',
++        llvm.inline_asm(None, [], f'bar.sync {barrier_idx}, {num_threads};', '~{memory}' if memory_clobber else '',
+                         has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+     else:
+         llvm.inline_asm(None, [barrier_idx.ir_value(loc=loc, ip=ip)],
+-                        f'bar.sync $0, {num_threads};', 'r',
++                        f'bar.sync $0, {num_threads};', 'r,~{memory}' if memory_clobber else 'r',
+                         has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+ 
+ 
+--- a/gc_moe/ptx/ld_st.py
++++ b/gc_moe/ptx/ld_st.py
+@@ -490,3 +490,41 @@
+     llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                     'st.release.gpu.global.u64 [$0], $1;', 'l,l,~{memory}',
+                     has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
++
++
++@dsl_user_op
++def st_release_gpu_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> None:
++    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
++                    'st.release.gpu.global.u32 [$0], $1;', 'l,r,~{memory}',
++                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
++
++
++@dsl_user_op
++def ld_relaxed_gpu_u32x4(src: cute.Pointer, *, loc=None, ip=None):
++    words = llvm.inline_asm(ir.Type.parse('!llvm.struct<(i32,i32,i32,i32)>'),
++        [src.toint(loc=loc, ip=ip).ir_value()],
++        'ld.relaxed.gpu.global.v4.u32 {$0, $1, $2, $3}, [$4];',
++        '=r,=r,=r,=r,l,~{memory}', has_side_effects=True,
++        asm_dialect=llvm.AsmDialect.AD_ATT)
++    return tuple(Uint32(llvm.extractvalue(T.i32(), words, [i])) for i in range(4))
++
++
++@dsl_user_op
++def fence_acquire_gpu(*, loc=None, ip=None) -> None:
++    llvm.inline_asm(None, [], 'fence.acquire.gpu;', '~{memory}',
++        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
++
++
++@dsl_user_op
++def ld_relaxed_sys_u64(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint64:
++    value = llvm.inline_asm(T.i64(), [ptr.toint(loc=loc, ip=ip).ir_value()],
++        'ld.relaxed.sys.global.u64 $0, [$1];', '=l,l,~{memory}',
++        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
++    return Uint64(value)
++
++
++@dsl_user_op
++def st_relaxed_sys_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None):
++    llvm.inline_asm(None, [ptr.toint(loc=loc,ip=ip).ir_value(), value.ir_value(loc=loc,ip=ip)],
++        'st.relaxed.sys.global.u64 [$0], $1;', 'l,l,~{memory}',
++        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+--- a/gc_moe/runtime/gc_moe.py
++++ b/gc_moe/runtime/gc_moe.py
+@@ -215,7 +215,10 @@
+     def __init__(self, owner: 'GreenContextPair', binaries: Sequence[RoleBinary],
+                  arguments: Sequence[_KernelArgs]):
+         fused_reduce = [x.role for x in binaries] == [1, 2, 4, 3]
+-        if not fused_reduce and [x.role for x in binaries] != [1, 2, 3]:
++        fused_finalize = [x.role for x in binaries] == [1,4]
++        if fused_finalize and not (owner.primary_ctx_roles and owner.dispatch_first):
++            raise ValueError('fused finalize requires the native dispatch-first launch')
++        if not fused_reduce and not fused_finalize and [x.role for x in binaries] != [1, 2, 3]:
+             raise ValueError('expected dispatch, compute, finalize cubins')
+         if fused_reduce and not owner.primary_ctx_roles:
+             raise ValueError('fused I reduction requires the primary context')
+@@ -263,6 +266,8 @@
+                     # checks readiness, while cleanup still waits for C.
+                     dependencies = nodes[:2]
+                     edge_data = [cu.CUgraphEdgeData(), _launch_order_edge()]
++                    if os.environ.get('GC_MOE_LL_GAP_TAIL','0') == '1':
++                        edge_data[1].from_port = cu.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
+                 node = _ok(cu.cuGraphAddNode(self.graph, dependencies, edge_data,
+                                              len(dependencies), params))
+                 if index == 1:
+@@ -595,7 +600,7 @@
+     # Calls in different process groups may need different SM budgets even
+     # on the same CUDA context. Reuse only the same effective SM request.
+     key = (int(current), requested_dispatch_sms, low_latency, ll_dispatch_sms, ll_dispatch_first,
+-           ll_finalize_first,
++           ll_finalize_first, os.environ.get('GC_MOE_LL_GAP_TAIL','0'),
+            _get_env_int('GC_MOE_LL_USE_GREEN', 0) if low_latency else 0,
+            _get_env_int('GC_MOE_LL_COMPUTE_SMS', 0) if low_latency else 0)
+     if key not in contexts or contexts[key]._state == 'closed':
+--- a/gc_moe/scheduler/gc_moe.py
++++ b/gc_moe/scheduler/gc_moe.py
+@@ -280,6 +280,7 @@
+                    incremental: cutlass.Constexpr = 0,
+                    dense: cutlass.Constexpr = 0,
+                    fixed_pool_blocks: cutlass.Constexpr = 0,
++                   shared_head: cutlass.Constexpr = False,
+ ) -> None:
+     """Publish shared and interleaved routed tasks, then the end sentinel."""
+     if cutlass.const_expr(sched_trace):
+@@ -292,13 +293,16 @@
+                        Uint32(compute_sms))
+     if cutlass.const_expr(shared_experts > 0):
+         shared_l1_clusters = l1_clusters * shared_experts
+-        iteration = publish_shared_phase(
+-            task, full, empty, shared_l1_count_ptr, iteration,
+-            Int32(lane), Uint32(block // 2),
+-            Uint32(GCBlockPhase.SharedLinear1),
+-            num_tokens, block_m, shared_l1_clusters,
+-            compute_sms, 2 * intermediate * shared_experts,
+-            hidden)
++        if cutlass.const_expr(shared_head):
++            iteration = Uint32(block // 2 < shared_l1_clusters)
++        else:
++            iteration = publish_shared_phase(
++                task, full, empty, shared_l1_count_ptr, iteration,
++                Int32(lane), Uint32(block // 2),
++                Uint32(GCBlockPhase.SharedLinear1),
++                num_tokens, block_m, shared_l1_clusters,
++                compute_sms, 2 * intermediate * shared_experts,
++                hidden)
+         if shared_l2_early:
+             iteration = publish_shared_phase(
+                 task, full, empty, shared_l2_count_ptr, iteration,
+--- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+@@ -41,6 +41,7 @@
+     FINALIZE_THREADS,
+     GCBufferLayout,
+     MAX_RANKS,
++    MAX_RING_BLOCKS,
+     SIGNAL_OFFSETS,
+ )
+ from ..layout.sym_buffer import mapped_peer_base
+@@ -55,6 +56,10 @@
+ )
+ from ..ptx.ld_st import (
+     st_release_gpu_u64,
++    st_release_gpu_u32,
++    ld_relaxed_gpu_u32x4,
++    ld_relaxed_sys_u64, st_relaxed_sys_u64,
++    fence_acquire_gpu,
+     EVICT_FIRST,
+     EVICT_NORMAL,
+     atom_add_u64,
+@@ -284,7 +289,7 @@
+                  fast_math: bool = True,
+                  has_stats: bool = False,
+                  nvlink_timeout_secs: int = DEFAULT_NVLINK_BARRIER_TIMEOUT_SECS,
+-                 *, role_config, lean_finalize: bool = False, rank_early: bool = False, replica_sp32: bool = False, c_grid_experiment: bool = False, combine_geometry: tuple[int, int, int] | None = None,
++                 *, role_config, shared_head: bool = False, tail_dep: bool = False, publish_tail: bool = False, lean_finalize: bool = False, rank_early: bool = False, replica_sp32: bool = False, c_grid_experiment: bool = False, combine_geometry: tuple[int, int, int] | None = None,
+                  routed_weight_linger: bool = False, sf_linger: int = 0, task_k_specialize: bool = False, phase_clone: int = 0,
+                  low_latency: bool = False, direct_pull: bool = False, no_ring_reuse: bool = False, l1_group: int = 1, direct_pipeline: bool = False, dispatch_first: bool = False,
+                  w2_prefetch: bool = False, w1_prefetch: bool = False,
+@@ -315,6 +320,27 @@
+         self.task_k_specialize = task_k_specialize and role == 2
+         # T32 register combine has no shared-memory consumers. Its cleanup
+         # fits CTA0, and ptxas can allocate the actual live register count.
++        self.tile_map = False
++        self.idle_tile_combine = False
++        self.tile_ready_words = SIGNAL_OFFSETS['l2_empty_count'] // 4 + MAX_RING_BLOCKS - 32768
++        self.fused_finalize = False
++        self.publish_tail = publish_tail
++        if publish_tail:
++            assert role in (2,3) and num_tokens == block_m == 32 and num_ranks == 4
++            assert compute_sms == 144 and local_experts == 8 and shared_experts == 1
++            assert hidden == 6144 and intermediate == 2048 and not fused_i
++        # This native decode path uses at most 40 ring slots. Reserve a
++        # disjoint suffix of the existing counter allocation; no layout/ABI
++        # growth, no reset, no atomics. Every CTA publishes every epoch.
++        self.tail_done_words = SIGNAL_OFFSETS['l2_empty_count'] // 4 + MAX_RING_BLOCKS - 144
++        if publish_tail:assert ring_tokens // block_m < MAX_RING_BLOCKS - 144
++        self.shared_head = shared_head
++        self.tail_dep = tail_dep
++        if shared_head:
++            assert role == 2 and shared_experts == 1 and num_tokens <= block_m and block_m in (16,32)
++            assert intermediate == 2048 and hidden == 6144 and not (fused_i or direct_pull or static_prefill)
++            assert math_stages > 1
++        if tail_dep:assert role == 2 and num_tokens == block_m == 32
+         self.lean_finalize = lean_finalize
+         if lean_finalize:
+             assert role == 3 and combine_register and not rank_early and not has_stats
+@@ -569,8 +595,9 @@
+     @cute.jit
+     def _initialize_shared_storage(self, slab: cute.Pointer,
+                                     physical_warp: Uint32, lane: Uint32) -> None:
+-        cute.arch.cluster_arrive_relaxed()
+-        cute.arch.cluster_wait()
++        if cutlass.const_expr(not self.shared_head):
++            cute.arch.cluster_arrive_relaxed()
++            cute.arch.cluster_wait()
+         if physical_warp == 0:
+             if elect_one_sync():
+                 if cutlass.const_expr(self.role == 1):
+@@ -620,6 +647,14 @@
+                 if lane < COMBINE_WARPS:
+                     cute.arch.mbarrier_init(combine + lane, 1)
+             cute.arch.mbarrier_init_fence()
++            if cutlass.const_expr(self.shared_head):
++                head_block, _, _ = cute.arch.block_idx()
++                if Uint32(head_block) < Uint32(self.l1_clusters * 2):
++                    if lane == Uint32(0):
++                        words = cute.recast_ptr(slab + self.shared_layout.tasks, dtype=Uint32)
++                        st_shared_u32x4(words, Uint32(GCBlockPhase.SharedLinear1), Uint32(0), Uint32(0), Uint32(head_block // 2))
++                        st_shared_u32x4(words + 4, Uint32(0), Uint32(self.num_tokens), Uint32(self.intermediate * 2), Uint32(self.hidden))
++                        cute.arch.mbarrier_arrive(full)
+         elif physical_warp == 3:
+             if cutlass.const_expr(self.role == 2):
+                 tptr = cute.recast_ptr(slab + self.shared_layout.tmem_ptr, dtype=Uint32)
+@@ -848,6 +883,13 @@
+                 signals[self.metadata_words + pool_token * 3] = src_rank
+                 signals[self.metadata_words + pool_token * 3 + 1] = src_token
+                 signals[self.metadata_words + pool_token * 3 + 2] = topk_slot
++                if cutlass.const_expr(self.tile_map):
++                    epoch = Uint32(ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4)) + Uint32(1)
++                    offset = (self.tile_ready_words + 4 * 40 * 48 * 2 + 48 * 2) * 4
++                    dst = cute.make_ptr(Uint64, mapped_peer_base(peer_ptrs, src_rank, self.num_ranks) + Uint64(offset) + Uint64((src_token * Uint32(8) + topk_slot) * Uint32(8)), cute.AddressSpace.gmem, assumed_align=8)
++                    # The entire mapping (generation, encoded pool id) is one atomic word.
++                    # It publishes no other data; W2 has the separate release/acquire flag.
++                    st_relaxed_sys_u64(dst, (Uint64(epoch) << Uint64(32)) | Uint64(pool_token // Uint32(self.block_m) + Uint32(1)))
+                 # The last remote G2S overlapped weight/SF work. Drain
+                 # it, store the chunk, then publish W1 after S2G finishes.
+                 if cutlass.const_expr(not self.direct_pull):
+@@ -873,13 +915,14 @@
+                         ready_epoch: Uint64) -> None:
+         # Publish completed peer FC2 stores even with no routed tokens.
+         # Epochs distinguish late old publications without resetting ready.
+-        if block == 0 and tid < self.num_ranks:
+-            dst = cute.make_ptr(
+-                Uint64, mapped_peer_base(peer_ptrs, Uint32(tid), self.num_ranks) +
+-                Uint64(SIGNAL_OFFSETS['combine_ready_grid_idx']) +
+-                Uint64(rank_idx * 8), cute.AddressSpace.gmem,
+-                assumed_align=8)
+-            st_release_sys_u64(dst, ready_epoch)
++        if cutlass.const_expr(not self.publish_tail):
++            if block == 0 and tid < self.num_ranks:
++                dst = cute.make_ptr(
++                    Uint64, mapped_peer_base(peer_ptrs, Uint32(tid), self.num_ranks) +
++                    Uint64(SIGNAL_OFFSETS['combine_ready_grid_idx']) +
++                    Uint64(rank_idx * 8), cute.AddressSpace.gmem,
++                    assumed_align=8)
++                st_release_sys_u64(dst, ready_epoch)
+         # Dual-buffered receive sums: this replay consumes the generation
+         # selected by the persistent parity word; the bump below flips it
+         # for the next replay, and role 1 of the replay that retires this
+@@ -949,6 +992,34 @@
+         # targets the alternate generation and ordering is carried by the
+         # all-expert sum acquires in the intervening call. Selected-peer
+         # ready acquires protect each source's single-buffer inputs/indices.
++
++    @cute.jit
++    def _publish_completed_tail(self, signals, peer_ptrs, rank_idx, lane, ready_epoch):
++        done = False
++        while cute.arch.vote_ballot_sync(done) != Uint32(0xffffffff):
++            if not done:
++                a, b, c, d = ld_relaxed_gpu_u32x4(signals.iterator + self.tail_done_words + lane * Uint32(4))
++                done = (a == Uint32(ready_epoch) and b == Uint32(ready_epoch) and
++                        c == Uint32(ready_epoch) and d == Uint32(ready_epoch))
++                if lane < Uint32(4):
++                    a, b, c, d = ld_relaxed_gpu_u32x4(signals.iterator + self.tail_done_words + Uint32(128) + lane * Uint32(4))
++                    done = done and (a == Uint32(ready_epoch) and b == Uint32(ready_epoch) and
++                                     c == Uint32(ready_epoch) and d == Uint32(ready_epoch))
++        # Strong relaxed reads followed by one acquire fence form the
++        # acquire pattern for every observed producer release. Keep the
++        # subsequent warp sync before the four system-scope publications.
++        fence_acquire_gpu()
++        # Warp memory synchronization carries all 32 lanes' acquires
++        # into the four publishing lanes. Ballot alone is not a memory fence.
++        cute.arch.sync_warp()
++        # The acquire chain includes every epilogue's stores. Publish to
++        # peers at system scope before waiting for scheduler/TMEM retirement.
++        if not self.idle_tile_combine and lane < Uint32(self.num_ranks):
++            dst = cute.make_ptr(Uint64,
++                mapped_peer_base(peer_ptrs, Uint32(lane), self.num_ranks) +
++                Uint64(SIGNAL_OFFSETS['combine_ready_grid_idx']) + Uint64(rank_idx * 8),
++                cute.AddressSpace.gmem, assumed_align=8)
++            st_release_sys_u64(dst, ready_epoch)
+ 
+     @cute.jit
+     def _role3_combine(self, signals: cute.Tensor, rank_idx: Uint32,
+@@ -1122,7 +1193,7 @@
+                                 block, physical_warp, lane, ready_epoch):
+         # Keep rank-level publication and the shared-first reduction order.
+         # Only the local contribution read/reduction/store path changes.
+-        if cutlass.const_expr(not self.lean_finalize):
++        if cutlass.const_expr(not self.lean_finalize or self.fused_finalize):
+             warpgroup_reg_alloc(self.epi_registers)
+         ready = signals.iterator + SIGNAL_OFFSETS['combine_ready_grid_idx'] // 4
+         routes = cute.recast_ptr(signals.iterator + self.topk_offset_words, dtype=Uint64)
+@@ -1141,6 +1212,10 @@
+                 lane_valid = expert < Uint64(self.num_ranks * self.local_experts)
+                 if lane_valid:
+                     peer = Uint32(expert) // Uint32(self.local_experts)
++            if cutlass.const_expr(self.publish_tail):
++                if lane == self.topk:
++                    lane_valid = True
++                    peer = rank_idx
+             peer_ready = not lane_valid
+             wait_start = read_clock64()
+             while cute.arch.vote_ballot_sync(peer_ready) != Uint32(0xffffffff):
+@@ -1188,6 +1263,87 @@
+         if cutlass.const_expr(self.internal_trace):
+             if physical_warp == 4 and lane == 0:
+                 stamp(signals, 3, block, 11)
++
++    @cute.jit
++    def _combine_idle_tiles(self, signals, y_out, block, warp, lane):
++        # 128 existing follower warps; each owns two tokens x six N128 tiles.
++        # All six tiles are checked independently, so an unready tile cannot
++        # prevent accumulation of another ready tile assigned to this warp.
++        consumer = Uint32(block // 2) * Uint32(2) + Uint32(warp - 2)
++        epoch = Uint64(ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4)) + Uint64(1)
++        routes = cute.recast_ptr(signals.iterator + self.topk_offset_words, dtype=Uint64)
++        data = cute.recast_ptr(signals.iterator, dtype=Uint8) + Uint64(self.combine_words * 4)
++        out = cute.recast_ptr(y_out.iterator, dtype=Uint8)
++        group, sublane = Uint32(lane // 16), Uint32(lane % 16)
++        token = (consumer % Uint32(16)) * Uint32(2) + group
++        tile_base = (consumer // Uint32(16)) * Uint32(6)
++        source_rank = Uint32(0)
++        valid = sublane == Uint32(8)
++        if sublane < Uint32(8):
++            route = routes[token * Uint32(8) + sublane]
++            valid = route < Uint64(32)
++            source_rank = Uint32(route) // Uint32(8)
++        mask = (Uint32(cute.arch.vote_ballot_sync(valid)) >> (group * Uint32(16))) & Uint32(511)
++        owner_bit = Uint32(1) << sublane
++        byte_offset = token * Uint32(self.hidden * 2) + tile_base * Uint32(256) + sublane * Uint32(16)
++        token_data = data + Uint64(byte_offset)
++        ready_addr = Uint64(0)
++        if sublane == Uint32(8):
++            ready_addr = Uint64((signals.iterator + self.tile_ready_words + Uint32(4 * 40 * 48 * 2) + tile_base * Uint32(2)).toint())
++        mapping = signals.iterator + self.tile_ready_words + Uint32(4 * 40 * 48 * 2 + 48 * 2) + (token * Uint32(8) + sublane) * Uint32(2)
++        pending = Uint64(mask) * Uint64(1 + 512 + 512**2 + 512**3 + 512**4 + 512**5)
++        acc = cute.make_rmem_tensor((6,8), Float32)
++        for j in cutlass.range_constexpr(6):
++            for k in cutlass.range_constexpr(8):acc[j,k] = Float32(0)
++        trace_any, trace_routed, trace_shared = False, False, False
++        if cutlass.const_expr(self.internal_trace):
++            if lane == 0:stamp(signals, 3, consumer, 0)
++        while cute.arch.vote_ballot_sync(pending != Uint64(0)) != Uint32(0):
++            if ready_addr == Uint64(0) and (Uint32(pending) & owner_bit) != Uint32(0):
++                word = ld_relaxed_sys_u64(mapping)
++                if Uint32(word >> Uint64(32)) == Uint32(epoch) and Uint32(word) != Uint32(0):
++                    pool = Uint32(word) - Uint32(1)
++                    index = (source_rank * Uint32(40) + pool) * Uint32(48) + tile_base
++                    ready_addr = Uint64((signals.iterator + self.tile_ready_words + index * Uint32(2)).toint())
++            for j in cutlass.range_constexpr(6):
++                tile_pending = Uint32(pending >> Uint64(j*9)) & Uint32(511)
++                if cute.arch.vote_ballot_sync(tile_pending != Uint32(0)) != Uint32(0):
++                    arrived = False
++                    if (tile_pending & owner_bit) != Uint32(0):
++                        if ready_addr != Uint64(0):
++                            flag = cute.make_ptr(Uint64, ready_addr + Uint64(j * 8), cute.AddressSpace.gmem, assumed_align=8)
++                            if ld_relaxed_sys_u64(flag) == epoch:
++                                arrived = ld_acquire_sys_u64(flag) == epoch
++                    available = (Uint32(cute.arch.vote_ballot_sync(arrived)) >> (group * Uint32(16))) & Uint32(511)
++                    cute.arch.sync_warp()
++                    if cutlass.const_expr(self.internal_trace):
++                        if lane == 0 and available != Uint32(0) and not trace_any:
++                            stamp(signals, 3, consumer, 1)
++                    for slot in cutlass.range_constexpr(9):
++                        if (available & Uint32(1 << slot)) != Uint32(0):
++                            src = token_data + Uint64(slot * self.capacity * self.hidden * 2 + j * 256)
++                            words = ld_global_u32x4(cute.recast_ptr(src, dtype=Uint32))
++                            for k in cutlass.range_constexpr(4):
++                                word = words[k]
++                                acc[j,k*2] = accumulate_bf16_into_f32(acc[j,k*2], Uint16(word & Uint32(65535)))
++                                acc[j,k*2+1] = accumulate_bf16_into_f32(acc[j,k*2+1], Uint16(word >> Uint32(16)))
++                    if cutlass.const_expr(self.internal_trace):
++                        if lane == 0:
++                            if available != Uint32(0) and not trace_any:
++                                stamp(signals, 3, consumer, 2)
++                                trace_any = True
++                            if (available & Uint32(255)) != Uint32(0) and not trace_routed:
++                                stamp(signals, 3, consumer, 3)
++                                trace_routed = True
++                            if (available & Uint32(256)) != Uint32(0) and not trace_shared:
++                                stamp(signals, 3, consumer, 5)
++                                trace_shared = True
++                    pending &= ~(Uint64(available) << Uint64(j*9))
++        for j in cutlass.range_constexpr(6):
++            dst = cute.recast_ptr(out + Uint64(byte_offset) + Uint64(j * 256), dtype=Uint32)
++            st_global_u32x4(dst, pack_bf16_pair(acc[j,0],acc[j,1]),pack_bf16_pair(acc[j,2],acc[j,3]),pack_bf16_pair(acc[j,4],acc[j,5]),pack_bf16_pair(acc[j,6],acc[j,7]))
++        if cutlass.const_expr(self.internal_trace):
++            if lane == 0:stamp(signals, 3, consumer, 11)
+ 
+     @cute.jit
+     def _role3_combine_ready_rank(self, signals, rank_idx, num_tokens, y_out,
+@@ -2109,6 +2265,13 @@
+                             signals[self.metadata_words + pool_token * 3] = src_rank
+                             signals[self.metadata_words + pool_token * 3 + 1] = src_token
+                             signals[self.metadata_words + pool_token * 3 + 2] = topk_slot
++                            if cutlass.const_expr(self.tile_map):
++                                epoch = Uint32(ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4)) + Uint32(1)
++                                offset = (self.tile_ready_words + 4 * 40 * 48 * 2 + 48 * 2) * 4
++                                dst = cute.make_ptr(Uint64, mapped_peer_base(peer_ptrs, src_rank, self.num_ranks) + Uint64(offset) + Uint64((src_token * Uint32(8) + topk_slot) * Uint32(8)), cute.AddressSpace.gmem, assumed_align=8)
++                                # The entire mapping (generation, encoded pool id) is one atomic word.
++                                # It publishes no other data; W2 has the separate release/acquire flag.
++                                st_relaxed_sys_u64(dst, (Uint64(epoch) << Uint64(32)) | Uint64(pool_token // Uint32(self.block_m) + Uint32(1)))
+                             # The last remote G2S overlapped weight/SF work. Drain
+                             # it, store the chunk, then publish W1 after S2G finishes.
+                             if cutlass.const_expr(not self.direct_pull):
+@@ -2143,32 +2306,59 @@
+                 if tid == 0:
+                     stamp(signals, 1, block, 12)
+         elif cutlass.const_expr(self.role == 2):
+-            if physical_warp == 0:
+-                # Each descriptor has its own aligned by-value kernel
+-                # parameter, in the configuration's map order.
+-                prefetch_tensormap(tensor_maps.iterator)
+-                prefetch_tensormap(tensor_map_1.iterator)
+-                prefetch_tensormap(tensor_map_2.iterator)
+-                prefetch_tensormap(tensor_map_3.iterator)
+-                prefetch_tensormap(tensor_map_4.iterator)
+-                prefetch_tensormap(tensor_map_5.iterator)
+-                prefetch_tensormap(tensor_map_6.iterator)
+-                prefetch_tensormap(tensor_map_7.iterator)
+-                prefetch_tensormap(tensor_map_8.iterator)
+-                prefetch_tensormap(tensor_map_9.iterator)
+-                prefetch_tensormap(tensor_map_10.iterator)
+-                prefetch_tensormap(tensor_map_11.iterator)
+-                prefetch_tensormap(tensor_map_12.iterator)
+-                prefetch_tensormap(tensor_map_13.iterator)
+-                prefetch_tensormap(tensor_map_14.iterator)
+-                prefetch_tensormap(tensor_map_15.iterator)
+-                prefetch_tensormap(tensor_map_16.iterator)
+-                prefetch_tensormap(tensor_map_17.iterator)
+-                if cutlass.const_expr(self.use_small_tile_path):
+-                    prefetch_tensormap(tensor_map_18.iterator)
+-                    prefetch_tensormap(tensor_map_19.iterator)
+-                    prefetch_tensormap(tensor_map_20.iterator)
+-                    prefetch_tensormap(tensor_map_21.iterator)
++            if cutlass.const_expr(self.shared_head):
++                if physical_warp == 0:
++                    prefetch_tensormap(tensor_map_9.iterator)
++                    prefetch_tensormap(tensor_map_10.iterator)
++                elif physical_warp == 1:
++                    prefetch_tensormap(tensor_map_11.iterator)
++                    prefetch_tensormap(tensor_map_12.iterator)
++                elif physical_warp == 4:
++                    prefetch_tensormap(tensor_maps.iterator)
++                    prefetch_tensormap(tensor_map_1.iterator)
++                    prefetch_tensormap(tensor_map_2.iterator)
++                elif physical_warp == 5:
++                    prefetch_tensormap(tensor_map_3.iterator)
++                    prefetch_tensormap(tensor_map_4.iterator)
++                    prefetch_tensormap(tensor_map_5.iterator)
++                elif physical_warp == 6:
++                    prefetch_tensormap(tensor_map_6.iterator)
++                    prefetch_tensormap(tensor_map_7.iterator)
++                    prefetch_tensormap(tensor_map_8.iterator)
++                elif physical_warp == 7:
++                    prefetch_tensormap(tensor_map_13.iterator)
++                    prefetch_tensormap(tensor_map_14.iterator)
++                    prefetch_tensormap(tensor_map_15.iterator)
++                elif physical_warp == 8:
++                    prefetch_tensormap(tensor_map_16.iterator)
++                    prefetch_tensormap(tensor_map_17.iterator)
++            else:
++                if physical_warp == 0:
++                    # Each descriptor has its own aligned by-value kernel
++                    # parameter, in the configuration's map order.
++                    prefetch_tensormap(tensor_maps.iterator)
++                    prefetch_tensormap(tensor_map_1.iterator)
++                    prefetch_tensormap(tensor_map_2.iterator)
++                    prefetch_tensormap(tensor_map_3.iterator)
++                    prefetch_tensormap(tensor_map_4.iterator)
++                    prefetch_tensormap(tensor_map_5.iterator)
++                    prefetch_tensormap(tensor_map_6.iterator)
++                    prefetch_tensormap(tensor_map_7.iterator)
++                    prefetch_tensormap(tensor_map_8.iterator)
++                    prefetch_tensormap(tensor_map_9.iterator)
++                    prefetch_tensormap(tensor_map_10.iterator)
++                    prefetch_tensormap(tensor_map_11.iterator)
++                    prefetch_tensormap(tensor_map_12.iterator)
++                    prefetch_tensormap(tensor_map_13.iterator)
++                    prefetch_tensormap(tensor_map_14.iterator)
++                    prefetch_tensormap(tensor_map_15.iterator)
++                    prefetch_tensormap(tensor_map_16.iterator)
++                    prefetch_tensormap(tensor_map_17.iterator)
++                    if cutlass.const_expr(self.use_small_tile_path):
++                        prefetch_tensormap(tensor_map_18.iterator)
++                        prefetch_tensormap(tensor_map_19.iterator)
++                        prefetch_tensormap(tensor_map_20.iterator)
++                        prefetch_tensormap(tensor_map_21.iterator)
+             if cutlass.const_expr(external_slab is None):
+                 smem = cutlass.utils.SmemAllocator()
+                 slab = cute.recast_ptr(smem.allocate(self.smem_bytes, 1024), dtype=Uint8)
+@@ -2190,6 +2380,30 @@
+             tptr = cute.recast_ptr(slab + self.shared_layout.tmem_ptr, dtype=Uint32)
+             cta_rank, _, _ = cute.arch.block_in_cluster_idx()
+             self._initialize_shared_storage(slab, Uint32(physical_warp), Uint32(lane))
++            if cutlass.const_expr(self.shared_head):
++                # The existing cluster join has published every barrier. Stage
++                # K0 immediately; no extra barrier, stage, or resident cluster.
++                if block < Uint32(self.l1_clusters * 2):
++                    if physical_warp == 0:
++                        load_mixed_k128_tma(
++                            generic_tensormap_ptr(tensor_map_9.iterator), generic_tensormap_ptr(tensor_map_10.iterator),
++                            generic_tensormap_ptr(tensor_map_11.iterator), generic_tensormap_ptr(tensor_map_12.iterator),
++                            data_a, data_sfa, data_b, data_sfb, data_full, data_empty,
++                            Uint32(0), Uint32(0), Uint32(0), Uint32(block), Uint32(0),
++                            Uint32(self.num_tokens), Uint32(self.block_m // 2), Uint32(self.hidden),
++                            Uint32(1), cta_rank, 0, self.block_m, self.sf_block_m,
++                            self.shared_weight_gran_k, True, self.shared_weight_cache_hint,
++                            self.routed_weight_linger, self.sf_linger)
++                    elif physical_warp == 1:
++                        load_mixed_k128_tma(
++                            generic_tensormap_ptr(tensor_map_9.iterator), generic_tensormap_ptr(tensor_map_10.iterator),
++                            generic_tensormap_ptr(tensor_map_11.iterator), generic_tensormap_ptr(tensor_map_12.iterator),
++                            data_a, data_sfa, data_b, data_sfb, data_full, data_empty,
++                            Uint32(0), Uint32(0), Uint32(0), Uint32(block), Uint32(0),
++                            Uint32(self.num_tokens), Uint32(self.block_m // 2), Uint32(self.hidden),
++                            Uint32(1), cta_rank, 1, self.block_m, self.sf_block_m,
++                            self.shared_weight_gran_k, True, self.shared_weight_cache_hint,
++                            self.routed_weight_linger, self.sf_linger)
+             # Warpgroup-uniform deallocation/allocation. The first WG
+             # runs load/MMA/scheduler; the other two run epilogue.
+             if physical_warp < 4:
+@@ -2197,19 +2411,33 @@
+             else:
+                 warpgroup_reg_alloc(self.epi_registers)
+             iteration = Uint32(0)
+-            # Dual-buffered receive sums: poll the generation selected by
+-            # the persistent parity word (volatile read, fresh from L2).
+-            gen = ld_volatile_u32(
+-                signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4) & Uint32(1)
+-            recv_ptr = signals.iterator + SIGNAL_OFFSETS['expert_recv_count_sum'] // 4 + \
+-                gen * Uint32(self.local_experts * 2)
+-            l1_count_ptr = signals.iterator + SIGNAL_OFFSETS['l1_task_count'] // 4
+-            l2_count_ptr = signals.iterator + SIGNAL_OFFSETS['l2_task_count'] // 4
+-            shared_l1_count_ptr = signals.iterator + SIGNAL_OFFSETS['shared_l1_task_count'] // 4
+-            shared_l2_count_ptr = signals.iterator + SIGNAL_OFFSETS['shared_l2_task_count'] // 4
+-            expert_counts = cute.make_rmem_tensor(
+-                ((self.local_experts + 31) // 32,), Uint32)
++            if cutlass.const_expr(not self.shared_head):
++                # Dual-buffered receive sums: poll the generation selected by
++                # the persistent parity word (volatile read, fresh from L2).
++                gen = ld_volatile_u32(
++                    signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4) & Uint32(1)
++                recv_ptr = signals.iterator + SIGNAL_OFFSETS['expert_recv_count_sum'] // 4 + \
++                    gen * Uint32(self.local_experts * 2)
++                l1_count_ptr = signals.iterator + SIGNAL_OFFSETS['l1_task_count'] // 4
++                l2_count_ptr = signals.iterator + SIGNAL_OFFSETS['l2_task_count'] // 4
++                shared_l1_count_ptr = signals.iterator + SIGNAL_OFFSETS['shared_l1_task_count'] // 4
++                shared_l2_count_ptr = signals.iterator + SIGNAL_OFFSETS['shared_l2_task_count'] // 4
++                expert_counts = cute.make_rmem_tensor(
++                    ((self.local_experts + 31) // 32,), Uint32)
+             if cta_rank == 0 and physical_warp == 3:
++                if cutlass.const_expr(self.shared_head):
++                    # Dual-buffered receive sums: poll the generation selected by
++                    # the persistent parity word (volatile read, fresh from L2).
++                    gen = ld_volatile_u32(
++                        signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4) & Uint32(1)
++                    recv_ptr = signals.iterator + SIGNAL_OFFSETS['expert_recv_count_sum'] // 4 + \
++                        gen * Uint32(self.local_experts * 2)
++                    l1_count_ptr = signals.iterator + SIGNAL_OFFSETS['l1_task_count'] // 4
++                    l2_count_ptr = signals.iterator + SIGNAL_OFFSETS['l2_task_count'] // 4
++                    shared_l1_count_ptr = signals.iterator + SIGNAL_OFFSETS['shared_l1_task_count'] // 4
++                    shared_l2_count_ptr = signals.iterator + SIGNAL_OFFSETS['shared_l2_task_count'] // 4
++                    expert_counts = cute.make_rmem_tensor(
++                        ((self.local_experts + 31) // 32,), Uint32)
+                 # Raw param-space map pointers; the scheduler warp prefetches
+                 # each L2 task's W2 tiles into L2 while Linear1 still computes.
+                 # The PTX bridge converts these uses like the loader's.
+@@ -2246,7 +2474,7 @@
+                         routed_w2_map, shared_w2_map, self.w2_prefetch,
+                         routed_w1_map, self.w1_prefetch, self.w1_prefetch_experts,
+                         self.sched_trace, self.sched_incremental,
+-                        self.dense, self.fixed_expert_blocks,
++                        self.dense, self.fixed_expert_blocks, self.shared_head,
+                     )
+             # The same two-slot task stream drives both TMA producer warps
+             # and the leader MMA warp. All three consume every valid phase.
+@@ -2254,6 +2482,8 @@
+                 task_words = cute.make_tensor(task, cute.make_layout((16,)))
+                 task_iter = Uint32(0)
+                 data_stage = Uint32(0)
++                if cutlass.const_expr(self.shared_head):
++                    data_stage = Uint32(block < Uint32(self.l1_clusters * 2))
+                 data_phase = Uint32(0)
+                 cached_pool = Uint32(0xffffffff)
+                 fused_cached_pool = Uint32(0xffffffff)
+@@ -2425,6 +2655,9 @@
+                             else Uint64(self.l1_full_mask)
+                         pending = Uint64(self.l1_full_mask)
+                         k_block = Uint32(0)
++                        if cutlass.const_expr(self.shared_head):
++                            if task_iter == Uint32(0) and task_phase == Uint32(GCBlockPhase.SharedLinear1):
++                                k_block = Uint32(1)
+                         while k_block < shape_k // Uint32(128):
+                             if not self.fused_i and task_phase == Uint32(GCBlockPhase.Linear2):
+                                 required_mask = Uint64(3) << (k_block * Uint32(2))
+@@ -2516,6 +2749,8 @@
+                 task_words = cute.make_tensor(task, cute.make_layout((16,)))
+                 task_iter = Uint32(0)
+                 data_stage = Uint32(0)
++                if cutlass.const_expr(self.shared_head):
++                    data_stage = Uint32(block < Uint32(self.l1_clusters * 2))
+                 data_phase = Uint32(0)
+                 if cutlass.const_expr(self.w1_warmup and self.w1_warmup_k > 0):
+                     # Before the first task lands, this loader warp has
+@@ -2662,6 +2897,9 @@
+                                 weight_k_offset = (Uint32(block) // Uint32(2) % Uint32(self.intermediate // self.fused_i)) * Uint32(self.fused_i // 128)
+                                 weight_shape_k = Uint32(self.intermediate)
+                         k_block = Uint32(0)
++                        if cutlass.const_expr(self.shared_head):
++                            if task_iter == Uint32(0) and task_phase == Uint32(GCBlockPhase.SharedLinear1):
++                                k_block = Uint32(1)
+                         if cutlass.const_expr(self.static_prefill):
+                             if task_iter == Uint32(0):
+                                 k_block = Uint32(self.math_stages)
+@@ -2711,6 +2949,11 @@
+                                     cute.arch.mbarrier_arrive(data_full + pre_k)
+                                 cute.arch.mbarrier_wait(data_full + pre_k, Uint32(0))
+                     task_iter += Uint32(1)
++                if cutlass.const_expr(self.tail_dep):
++                    # This CTA's weight loader has issued its final task.
++                    # Admit F while the last MMA/epilogue stages drain. F's
++                    # original griddep wait remains the data/cleanup gate.
++                    cute.arch.griddepcontrol_launch_dependents()
+             if cta_rank == 0 and physical_warp == 2:
+                 task_words = cute.make_tensor(task, cute.make_layout((16,)))
+                 # Create the two swapped K-major data descriptor bases
+@@ -2993,7 +3236,7 @@
+                         # Match the reference's lane-0 exchange so valid-M
+                         # controls the epilogue uniformly within each warp.
+                         valid_m = cute.arch.shuffle_sync(valid_m, 0)
+-                        if not self.fused_i and not self.no_ring_reuse and physical_warp == 4 and \
++                        if not self.idle_tile_combine and not self.fused_i and not self.no_ring_reuse and physical_warp == 4 and \
+                                 task_phase == Uint32(GCBlockPhase.Linear2):
+                             if elect_one_sync():
+                                 # The final MMA commit completed every K128
+@@ -3453,7 +3696,20 @@
+                             # global partials. Task-slot and TMEM reuse retain
+                             # their counted barriers; no shared output is reused.
+                         else:
+-                            sync_aligned(256, 2)
++                            sync_aligned(256, 2, memory_clobber=self.idle_tile_combine)
++                    if cutlass.const_expr(self.idle_tile_combine):
++                        if physical_warp == 4 and (task_phase == Uint32(GCBlockPhase.Linear2) or task_phase == Uint32(GCBlockPhase.SharedLinear2)):
++                            # One direct release per destination rank for the
++                            # completed MxN128 block; no per-token publication.
++                            tile = n_cluster * Uint32(2) + cta_rank
++                            epoch = Uint64(ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4)) + Uint64(1)
++                            if task_phase == Uint32(GCBlockPhase.SharedLinear2):
++                                if lane == 0:
++                                    st_release_gpu_u64(signals.iterator + self.tile_ready_words + Uint32(4 * 40 * 48 * 2) + tile * Uint32(2), epoch)
++                            elif lane < self.num_ranks:
++                                index = (rank_idx * Uint32(40) + pool_block) * Uint32(48) + tile
++                                dst = cute.make_ptr(Uint64, mapped_peer_base(peer_ptrs, Uint32(lane), self.num_ranks) + Uint64(self.tile_ready_words * 4) + Uint64(index) * Uint64(8), cute.AddressSpace.gmem, assumed_align=8)
++                                st_release_sys_u64(dst, epoch)
+                     is_w1_release = task_phase == Uint32(GCBlockPhase.Linear1)
+                     if cutlass.const_expr(self.shared_experts > 0):
+                         is_w1_release = is_w1_release or \
+@@ -3501,7 +3757,14 @@
+                     sync_aligned(256, 2)
+                 # The same full epilogue warp in both CTAs retires TMEM.
+                 if physical_warp == 4:
++                    if cutlass.const_expr(self.publish_tail):
++                        if lane == 0:
++                            epoch = ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4) + Uint32(1)
++                            st_release_gpu_u32(signals.iterator + self.tail_done_words + block, epoch)
+                     tmem_free_2cta(tptr[0], Uint32(self.tmem_cols))
++            if cutlass.const_expr(self.idle_tile_combine):
++                if cta_rank == 1 and block < 128 and (physical_warp == 2 or physical_warp == 3):
++                    self._combine_idle_tiles(signals, y_out, Uint32(block), Uint32(physical_warp), Uint32(lane))
+         else:
+             # Both graph workers precede role 3. Fused finalization uses
+             # warp-owned barriers; legacy paths retain the whole-CTA join.
+@@ -3535,7 +3798,15 @@
+                     # The validated decode pool has at most 40 blocks, all
+                     # covered by CTA0's 128 cleanup threads.
+                     if block == Uint32(0):
+-                        cute.arch.griddepcontrol_wait()
++                        if cutlass.const_expr(self.publish_tail):
++                            if physical_warp == 0:
++                                self._publish_completed_tail(signals, peer_ptrs, rank_idx, Uint32(lane), ready_epoch)
++                        if cutlass.const_expr(self.fused_finalize):
++                            # Import warp0's grid-wide acquire before any of
++                            # the 128 footer threads clear reusable counters.
++                            sync_aligned(128, 1, memory_clobber=True)
++                        else:
++                            cute.arch.griddepcontrol_wait()
+                         self._role3_dispatch(signals, peer_ptrs, rank_idx,
+                             Uint32(tid), Uint32(block), recv_ptr, stats, ready_epoch)
+                 else:
+--- a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+@@ -211,14 +211,16 @@
+ 
+ 
+ def _get_or_compile_binaries(key: tuple, identity: CompilerIdentity,
+-                             target: str, compile_roles) -> tuple[RoleBinary, RoleBinary, RoleBinary]:
++                             target: str, compile_roles, expected_roles=(1,2,3)) -> tuple[RoleBinary, ...]:
+     """Publish a complete cubin set once, after compiler identity is stable."""
++    assert expected_roles in ((1,2,3),(1,4))
++    key = (key, expected_roles)
+     with COMPILE_LOCK:
+         binaries = _BINARY_CACHE.get(key)
+         if binaries is None:
+             binaries = tuple(compile_roles())
+-            if len(binaries) != 3 or tuple(item.role for item in binaries) != (1, 2, 3):
+-                raise RuntimeError('GC role compilation did not produce all three roles')
++            if tuple(item.role for item in binaries) != expected_roles:
++                raise RuntimeError('GC role compilation produced an incomplete role set')
+             if _compiler_identity(target) != identity:
+                 raise RuntimeError('compiler identity changed while compiling role binaries')
+             _BINARY_CACHE[key] = binaries
+@@ -988,12 +990,24 @@
+     # Four forward/reverse captures reproduced a small T32 finalize gain.
+     # Keep every other shape and early-combine policy unchanged; 0 is an
+     # opt-out for paired regression measurements.
++    shared_head = os.environ.get('GC_MOE_LL_GAP_HEAD','0') == '1'
++    tail_dep = os.environ.get('GC_MOE_LL_GAP_TAIL','0') == '1'
++    publish_tail = os.environ.get('GC_MOE_LL_GAP_PUBLISH','0') == '1'
++    if publish_tail:assert tail_dep and not stats and sym_buffer.layout.ring_tokens // config.block_m < (1 << 20) - 144
++    if shared_head or tail_dep:
++        assert phase_scope and phase_clone == 2 and compute_grid == 144
++    if tail_dep:assert config.tokens == config.block_m == 32 and context.finalize_first
+     lean_finalize = (phase_scope and phase_clone == 2 and config.tokens == config.block_m == 32 and
+                      compute_grid == 144 and dispatch_grid == 8 and
+                      combine_geometry == (24, 512, 1) and combine_register and
+-                     not context.finalize_first and not combine_early and
++                     (not context.finalize_first or tail_dep) and not combine_early and
+                      os.environ.get('GC_MOE_LL_LEAN_FINALIZE', '1') == '1')
+-    key = (key, lean_finalize, combine_early, replica_register, replica_sp32, compute_grid_request,compute_compressed_scope,compute_grid_requested,compute_grid,dispatch_grid_request,dispatch_grid_requested, dispatch_mask,dispatch_grid, phase_clone, task_k_specialize, low_latency, direct_pull, no_ring_reuse, combine_register, l1_group, direct_pipeline,
++    fused_finalize = os.environ.get('GC_MOE_LL_FUSED_FINALIZE','0') == '1'
++    if fused_finalize:
++        assert phase_scope and phase_clone == 2 and config.tokens == config.block_m == 32
++        assert compute_grid == 144 and dispatch_grid == 8 and lean_finalize
++        assert not (shared_head or tail_dep or publish_tail or context.finalize_first)
++    key = (key, fused_finalize, shared_head, tail_dep, publish_tail, lean_finalize, combine_early, replica_register, replica_sp32, compute_grid_request,compute_compressed_scope,compute_grid_requested,compute_grid,dispatch_grid_request,dispatch_grid_requested, dispatch_mask,dispatch_grid, phase_clone, task_k_specialize, low_latency, direct_pull, no_ring_reuse, combine_register, l1_group, direct_pipeline,
+            context.dispatch_first, context.finalize_first, w2_prefetch,
+            w1_prefetch, w1_prefetch_experts, sched_trace, b_ahead, fast_pub,
+            pub_merge, w1_warmup, w1_warmup_k, inc_sched, pub_nosync, dense, dense_shared_a, dense_overlap, dense_bulk, dense_cohort, dense_ack, internal_trace, reg_scatter, static_experts, static_prefill, static_tail, destination_gather)
+@@ -1047,9 +1061,14 @@
+                         sched_incremental=inc_sched,
+                         pub_nosync=pub_nosync,
+                         dense=dense, dense_shared_a=dense_shared_a, dense_overlap=dense_overlap, dense_bulk=dense_bulk, dense_cohort=dense_cohort, dense_ack=dense_ack, internal_trace=internal_trace,
+-                        role_config=role_configs[index], lean_finalize=lean_finalize and role==3, rank_early=combine_early and role==3, replica_sp32=replica_sp32 and task_k_specialize and role!=1, c_grid_experiment=role==2 and compute_grid!=context.compute_sms,
++                        role_config=role_configs[index], shared_head=shared_head and role==2, tail_dep=tail_dep and role==2, publish_tail=publish_tail and role in (2,3), lean_finalize=lean_finalize and role==3, rank_early=combine_early and role==3, replica_sp32=replica_sp32 and task_k_specialize and role!=1, c_grid_experiment=role==2 and compute_grid!=context.compute_sms,
+                         combine_geometry=combine_geometry if role == 3 else None)
+                     role_kernels.append(role_kernel)
++                fused_module = None
++                if fused_finalize:
++                    from ...impls.sm100_gc_moe_fused_finalize import GCMoEFusedFinalize
++                    fused_module = GCMoEFusedFinalize(role_kernels[1], role_kernels[2])
++                    role_kernels[0].tile_map = True
+                 binary_key = _binary_key(
+                     compiler_identity, tuple(role_kernels), role_resources,
+                     combine_resources, sym_buffer, y, weights, stats)
+@@ -1068,6 +1087,7 @@
+                     clamp_view, alpha_view = Float32(0.0), Float32(1.0)
+                     compiled_binaries = []
+                     for index, (role, role_kernel) in enumerate(zip((1, 2, 3), role_kernels)):
++                        if fused_finalize and role == 3:continue
+                         compile_args = ((signal_view, peer_view, rank_view, token_view,
+                                          map_views[0], None, None,
+                                          clamp_view, alpha_view, *map_views[1:])
+@@ -1079,19 +1099,26 @@
+                                         (signal_view, peer_view, rank_view, token_view,
+                                          None, None, None,
+                                          clamp_view, alpha_view))
+-                        cubin = compile_kernel(
+-                            role_kernel, compile_args, compiler_identity,
+-                            lambda ptx, dump_dir: _assemble_role_value_params(
+-                                ptx, role, dump_dir, target=compiler_target,
+-                                use_small_tile_path=small_tile_path,
+-                                sched_prefetch=w1_prefetch or w2_prefetch or b_ahead or w1_warmup,
+-                                prefill_stages=role_kernel.math_stages if static_prefill and role == 2 else 0,
+-                                task_k_specialize=task_k_specialize and role == 2,
+-                                phase_clone=phase_clone if role == 2 else 0,
+-                                ptxas_options=compiler_identity.ptxas_options))
++                        if fused_finalize and role == 2:
++                            from .sm100_gc_moe_fused_finalize import assemble_fused_finalize
++                            compile_args = (signal_view, peer_view, rank_view, token_view,
++                                map_views[0], clamp_view, alpha_view, *map_views[1:], y_view, stats_view)
++                            cubin = compile_kernel(fused_module, compile_args, compiler_identity,
++                                lambda ptx, dump_dir: assemble_fused_finalize(ptx,dump_dir,compiler_identity))
++                        else:
++                            cubin = compile_kernel(
++                                role_kernel, compile_args, compiler_identity,
++                                lambda ptx, dump_dir: _assemble_role_value_params(
++                                    ptx, role, dump_dir, target=compiler_target,
++                                    use_small_tile_path=small_tile_path,
++                                    sched_prefetch=w1_prefetch or w2_prefetch or b_ahead or w1_warmup,
++                                    prefill_stages=role_kernel.math_stages if static_prefill and role == 2 else 0,
++                                    task_k_specialize=task_k_specialize and role == 2,
++                                    phase_clone=phase_clone if role == 2 else 0,
++                                    ptxas_options=compiler_identity.ptxas_options))
+                         role_config = role_configs[index]
+                         compiled_binaries.append(RoleBinary(
+-                            role, cubin, 0 if lean_finalize and role==3 else role_kernel.smem_bytes if destination_gather and role == 1 else role_config.dynamic_smem,
++                            4 if fused_finalize and role==2 else role, cubin, 0 if lean_finalize and role==3 else role_kernel.smem_bytes if destination_gather and role == 1 else role_config.dynamic_smem,
+                             role_config.threads,
+                             dispatch_grid if role == 1 else
+                             compute_grid if role == 2 else
+@@ -1099,7 +1126,8 @@
+                     return compiled_binaries
+ 
+                 binaries = _get_or_compile_binaries(
+-                    binary_key, compiler_identity, compiler_target, compile_roles)
++                    binary_key, compiler_identity, compiler_target, compile_roles,
++                    expected_roles=(1,4) if fused_finalize else (1,2,3))
+                 prepared = _Prepared(maps, binaries, weights)
+                 if _compiler_identity(compiler_target) != compiler_identity:
+                     raise RuntimeError('compiler identity changed while preparing role binaries')
+@@ -1126,6 +1154,9 @@
+                   clamp_arg, alpha_arg, *map_args),
+                  (signal_arg, peer_arg, rank_arg, token_arg, role3_map_arg,
+                   y_arg, stats_arg, clamp_arg, alpha_arg))
++    if fused_finalize:
++        arguments = (arguments[0], (signal_arg, peer_arg, rank_arg, token_arg,
++            clamp_arg, alpha_arg, y_arg, stats_arg, *map_args))
+     return list(prepared.binaries), arguments
+ 
+ def launch_gc_moe(config, y, l1_weights, l2_weights, sym_buffer,
+--- a/gc_moe/impls/sm100_gc_moe_fused_finalize.py
++++ b/gc_moe/impls/sm100_gc_moe_fused_finalize.py
+@@ -0,0 +1,71 @@
++"""Native compute followed by register-only finalize in the same resident grid."""
++import cutlass
++import cutlass.cute as cute
++from cutlass import Uint8, Uint32, Uint64
++from ..layout.gc_moe import SIGNAL_OFFSETS
++from ..ptx.ld_st import ld_volatile_u32, st_release_gpu_u32
++from ..ptx.utils import warpgroup_reg_alloc
++from .sm100_fp8_fp4_gc_moe import sync_aligned
++
++
++class GCMoEFusedFinalize:
++    def __init__(self, compute, finalize):
++        assert compute.role == 2 and finalize.role == 3
++        assert compute.compute_sms == 144 and compute.num_tokens == compute.block_m == 32
++        assert finalize.lean_finalize and finalize.combine_register and not finalize.has_stats
++        assert compute.num_ranks == 4 and compute.shared_experts == 1
++        assert compute.local_experts == 8 and compute.topk == 8
++        assert compute.ring_blocks < (1 << 20) - 144
++        assert finalize.combine_chunks == 24 and finalize.combine_chunk_bytes == 512
++        assert finalize.num_tokens * finalize.combine_chunks >= compute.compute_sms
++        assert compute.hidden == 6144 and compute.intermediate == 2048
++        assert not compute.fused_i and not compute.w2_reg_scatter and not compute.dense
++        assert compute.ring_blocks < (1 << 20) - 32768
++        assert 32 * 48 * 9 * 2 < 32768 - 144
++        bound = (4 * 32 * 8 + 31) // 32 + 8
++        assert bound <= compute.ring_blocks
++        compute.idle_tile_combine = finalize.idle_tile_combine = True
++        compute.non_epi_registers = 88
++        assert 128 * compute.non_epi_registers + 256 * compute.epi_registers <= 64512
++        self.compute, self.finalize = compute, finalize
++        self.grid = compute.compute_sms
++        self.smem_bytes = compute.smem_bytes
++        finalize.finalize_sms = self.grid
++        finalize.publish_tail = True
++        finalize.fused_finalize = True
++        # Non-epilogue WG expands 40 -> 80 only after C retires. The two
++        # epilogue WGs keep their original 208 registers; peak is 63488.
++        assert 128 * 80 + 256 * compute.epi_registers <= 64512
++
++    @cute.kernel
++    def kernel(self, signals: cute.Tensor, peer_ptrs: cute.Tensor, rank_idx: Uint32, num_tokens: Uint32, tensor_maps, activation_clamp, activation_alpha, tensor_map_1, tensor_map_2, tensor_map_3, tensor_map_4, tensor_map_5, tensor_map_6, tensor_map_7, tensor_map_8, tensor_map_9, tensor_map_10, tensor_map_11, tensor_map_12, tensor_map_13, tensor_map_14, tensor_map_15, tensor_map_16, tensor_map_17, y_out, stats):
++        alloc = cutlass.utils.SmemAllocator()
++        slab = cute.recast_ptr(alloc.allocate(self.smem_bytes, 1024), dtype=Uint8)
++        self.compute.worker_body(signals, peer_ptrs, rank_idx, num_tokens, tensor_maps, y_out, stats, activation_clamp, activation_alpha, tensor_map_1, tensor_map_2, tensor_map_3, tensor_map_4, tensor_map_5, tensor_map_6, tensor_map_7, tensor_map_8, tensor_map_9, tensor_map_10, tensor_map_11, tensor_map_12, tensor_map_13, tensor_map_14, tensor_map_15, tensor_map_16, tensor_map_17, None, None, None, None, slab)
++        # Local compute and the follower consumers have both finished.
++        cute.arch.sync_threads()
++        cute.arch.griddepcontrol_wait()
++        block, _, _ = cute.arch.block_idx()
++        tid, _, _ = cute.arch.thread_idx()
++        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
++        if warp < 4:
++            warpgroup_reg_alloc(88)
++        if tid == 0:
++            epoch = ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4) + Uint32(1)
++            st_release_gpu_u32(signals.iterator + self.finalize.tail_done_words + Uint32(block), epoch)
++        # Only the existing cleanup footer remains. It waits for all CTAs,
++        # hence all producers AND consumers, before resetting shared state.
++        if block == 0 and warp < 4:
++            ready_epoch = Uint64(ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4)) + Uint64(1)
++            if warp == 0:
++                self.finalize._publish_completed_tail(signals, peer_ptrs, rank_idx, Uint32(tid % 32), ready_epoch)
++            sync_aligned(128, 3, memory_clobber=True)
++            recv_ptr = signals.iterator + SIGNAL_OFFSETS['expert_recv_count_sum'] // 4
++            self.finalize._role3_dispatch(signals, peer_ptrs, rank_idx, Uint32(tid), Uint32(block), recv_ptr, stats, ready_epoch)
++        cute.arch.cluster_arrive()
++        cute.arch.cluster_wait()
++
++    @cute.jit
++    def __call__(self, signals: cute.Tensor, peer_ptrs: cute.Tensor, rank_idx: Uint32, num_tokens: Uint32, tensor_maps, activation_clamp, activation_alpha, tensor_map_1, tensor_map_2, tensor_map_3, tensor_map_4, tensor_map_5, tensor_map_6, tensor_map_7, tensor_map_8, tensor_map_9, tensor_map_10, tensor_map_11, tensor_map_12, tensor_map_13, tensor_map_14, tensor_map_15, tensor_map_16, tensor_map_17, y_out, stats):
++        self.kernel(signals, peer_ptrs, rank_idx, num_tokens, tensor_maps, activation_clamp, activation_alpha, tensor_map_1, tensor_map_2, tensor_map_3, tensor_map_4, tensor_map_5, tensor_map_6, tensor_map_7, tensor_map_8, tensor_map_9, tensor_map_10, tensor_map_11, tensor_map_12, tensor_map_13, tensor_map_14, tensor_map_15, tensor_map_16, tensor_map_17, y_out, stats).launch(grid=(self.grid, 1, 1), block=(384, 1, 1),
++            max_number_threads=(384, 1, 1), cluster=(2, 1, 1), min_blocks_per_mp=1)
+--- a/gc_moe/jit_kernels/impls/sm100_gc_moe_fused_finalize.py
++++ b/gc_moe/jit_kernels/impls/sm100_gc_moe_fused_finalize.py
+@@ -0,0 +1,23 @@
++import re
++from ...runtime.jit import assemble_ptx, ptx_target
++
++
++def assemble_fused_finalize(ptx, dump_dir, identity):
++    from . import sm100_fp8_fp4_gc_moe as ref
++    ptx = ref._clean_cute_ptx(ptx)
++    assert ptx_target(ptx) == identity.target
++    formals = ref._entry_formals(ptx)
++    expected = ('ptr','ptr','u32','u32','ptr','f32','f32') + ('ptr',) * 19
++    assert len(formals) == len(expected) == 26
++    for i, (line, kind) in enumerate(zip(formals, expected)):
++        pattern = (r'\.align\s+8\s+\.b8\s+\S+_param_' + str(i) + r'\[8\]'
++            if kind == 'ptr' else r'\.' + kind + r'\s+\S+_param_' + str(i))
++        assert re.search(pattern + r',?\s*$', line), (i,line)
++    ptx = ref._rewrite_value_formal(ptx, 1, 592, 8)
++    for i in (4, *range(7,24)):
++        ptx = ref._rewrite_value_formal(ptx, i, 128, 128, raw_param_address=True)
++    ptx = ref._convert_role2_map_uses(ptx,18,task_k_specialize=True,phase_clone=2)
++    formals = ref._entry_formals(ptx)
++    order = (0,1,2,3,5,6,24,25,4,*range(7,24))
++    ptx = ptx.replace('\n'.join(formals), ',\n'.join(formals[i].rstrip().rstrip(',') for i in order),1)
++    return assemble_ptx(ptx,dump_dir,'fused_finalize_value_params',target=identity.target,ptxas_options=identity.ptxas_options)

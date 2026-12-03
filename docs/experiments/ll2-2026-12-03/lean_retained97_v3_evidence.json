@@ -1,0 +1,43 @@
+{
+  "name": "lean_retained97_v3",
+  "state": {
+    "pid": 1646927,
+    "status": "complete",
+    "completed": [
+      "lean_retained97_v3_m3_check_T32",
+      "lean_retained97_v3_m3_perfA",
+      "lean_retained97_v3_m3_perfB"
+    ],
+    "name": "lean_retained97_v3",
+    "previous": "lean_retained97_v2",
+    "job": "lean_retained97_v3_m3_perfB",
+    "child": 1647668,
+    "source_unchanged": true
+  },
+  "rows": [
+    {
+      "mode": 3,
+      "T": 32,
+      "capture": "A",
+      "baseline_us": 50.09525095726833,
+      "candidate_us": 49.87549898447084,
+      "delta_us": -0.21975197279748837,
+      "median_delta_us": -0.22266769409179688,
+      "null_baseline_us": -0.031206525061741347,
+      "null_candidate_us": 0.1767824346368963,
+      "n": 121
+    },
+    {
+      "mode": 3,
+      "T": 32,
+      "capture": "B",
+      "baseline_us": 49.88747703930563,
+      "candidate_us": 49.65977462264132,
+      "delta_us": -0.2277024166643127,
+      "median_delta_us": -0.21933364868164062,
+      "null_baseline_us": -0.13471080054921553,
+      "null_candidate_us": -0.034016632836712295,
+      "n": 121
+    }
+  ]
+}
